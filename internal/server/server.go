@@ -1,5 +1,6 @@
 // Package server hosts the redcon protocol shell: TCP listening, connection
-// lifecycle management, and strictly serial per-connection pipelining.
+// lifecycle management, and per-connection pipelining — strictly serial by default,
+// or windowed with per-key ordering when Options.PipelineWindow is set (window.go).
 //
 // The shell owns no business semantics. It assembles a redcon server, manages
 // the connection lifecycle (accept/close), attaches per-connection state, and
@@ -25,10 +26,11 @@ import (
 // the per-connection state and the raw command arguments, and are responsible
 // for writing a RESP2 reply via c.Redcon().
 //
-// The shell invokes Dispatch strictly one command at a time per connection, so
-// implementations must not assume they may be called concurrently for the same
-// Conn, and must not spawn concurrency that would reorder replies on a single
-// connection.
+// The shell never calls Dispatch concurrently for the same *Conn. In
+// pipeline-window mode commands of one connection may run concurrently, but each
+// runs on its own *Conn (see Conn.fork) and the shell writes the replies back in
+// arrival order, so implementations still write exactly one reply per call and
+// must not spawn concurrency of their own that writes to the connection.
 type Dispatcher interface {
 	Dispatch(ctx context.Context, c *Conn, args [][]byte)
 }
@@ -55,6 +57,18 @@ type Options struct {
 	// check. Note: redcon buffers the command before this callback, so this caps
 	// processing rather than the transient read buffer.
 	MaxCommandBytes int
+
+	// PipelineWindow caps how many commands of one connection may be read but not
+	// yet replied to in pipeline-window mode (see window.go). 0 disables the mode.
+	PipelineWindow int
+
+	// PipelineShards is the number of per-connection workers commands on distinct
+	// keys run on concurrently in pipeline-window mode. 0 disables the mode.
+	PipelineShards int
+
+	// ShardKey reports whether a command may run concurrently with commands on other
+	// keys, and its key. Commands it rejects run as barriers. nil disables the mode.
+	ShardKey func(args [][]byte) (key []byte, ok bool)
 }
 
 // Server is the redcon protocol shell. It is safe to construct with New and
@@ -112,6 +126,14 @@ func (s *Server) onCommand(rc redcon.Conn, cmd redcon.Command) {
 		return
 	}
 
+	// A read that carried more than one command means the client pipelines:
+	// switch this connection to window mode for the rest of its life. Clients
+	// sending one command per round trip stay on the serial path below.
+	if s.windowEnabled() && len(rc.PeekPipeline()) > 0 {
+		s.serveWindow(connContext(rc), rc, c, cmd)
+		return
+	}
+
 	if s.opts.MaxCommandBytes > 0 && len(cmd.Raw) > s.opts.MaxCommandBytes {
 		rc.WriteError("ERR command exceeds the configured maximum size")
 		return
@@ -131,16 +153,26 @@ func (s *Server) onCommand(rc redcon.Conn, cmd redcon.Command) {
 	s.mu.RUnlock()
 	defer s.inflight.Done()
 
-	ctx := context.Background()
+	s.dispatcher.Dispatch(connContext(rc), c, cmd.Args)
+}
+
+// connContext returns the per-connection context the embedded transport exposes,
+// or context.Background for a plain TCP connection.
+func connContext(rc redcon.Conn) context.Context {
 	if conn, ok := rc.NetConn().(interface{ ConnectionContext() context.Context }); ok {
-		ctx = conn.ConnectionContext()
+		return conn.ConnectionContext()
 	}
-	s.dispatcher.Dispatch(ctx, c, cmd.Args)
+	return context.Background()
 }
 
 // onClosed runs when a connection is torn down. The shell keeps no per-server
 // connection registry, so cleanup is limited to observability.
 func (s *Server) onClosed(rc redcon.Conn, err error) {
+	if c, ok := rc.Context().(*Conn); ok && c != nil && c.windowed {
+		// redcon reports a detached connection with its internal "detached" error;
+		// the window recorded the real reason.
+		err = c.closeErr
+	}
 	if err != nil {
 		log.Printf("redimos: connection %s closed: %v", rc.RemoteAddr(), err)
 	}

@@ -82,6 +82,30 @@ strongly-consistent proxy over the redimo default table.
 | `MaxCollectionResult` | Cap members a whole-collection reply (HGETALL/SMEMBERS/LRANGE/…) may materialize; `0` disables. | `0` |
 | `MaxCommandBytes` | Reject a single command whose raw wire size exceeds N bytes; `0` disables. | `0` |
 | `AutoCreateTable` | Create the table with redimo's schema if missing, else verify an existing table is redimo-compatible, before returning (mirrors the CLI `-auto-create-table`; needs `dynamodb:DescribeTable`+`CreateTable`). | `false` |
+| `PipelineWindow` | Max commands of one pipelining connection in flight at once (mirrors `-pipeline-window`); range `[0, 65536]`, `0` keeps strictly serial execution. | `0` |
+| `PipelineShards` | Per-connection workers that commands on different keys are hashed onto (mirrors `-pipeline-shards`); range `[0, 1024]`, `0` keeps strictly serial execution. | `0` |
+
+### Pipeline window mode
+
+By default every connection runs its commands strictly one at a time, so a go-redis
+`Pipelined` batch of N commands costs N DynamoDB round trips back to back, and go-redis
+applies one `ReadTimeout` (3s by default) to the whole batch. Setting both
+`PipelineWindow` and `PipelineShards` above 0 (for example 256 and 16, the CLI defaults)
+lets a pipelined batch run commands on different keys concurrently:
+
+- Single-key commands (GET, SET, HSET, INCR, ZADD, EXPIRE, …) are hashed by key onto
+  `PipelineShards` workers. Commands on the same key run in the order sent.
+- Every other command (multi-key commands, SELECT, AUTH, QUIT, the SCAN family, and any
+  command not on the list) is a barrier: it starts after everything before it finished,
+  and nothing after it starts until it is done.
+- Replies come back in the order sent, byte-for-byte as with serial execution.
+
+Writes to different keys may become visible to **other** connections in a different
+order than they were sent. Code that relies on "write the data, then write the ready
+flag" across two keys within one pipeline should split them into two pipelines or use a
+single multi-key command such as `MSET`. The embedding uses the `*dynamodb.Client` you
+pass in unchanged; if you enable many shards, consider raising its HTTP transport's
+`MaxIdleConnsPerHost` (the AWS SDK default is 10). See `doc/flags.md` §4a for sizing.
 
 ## Example
 

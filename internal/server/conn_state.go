@@ -9,11 +9,11 @@ import "github.com/tidwall/redcon"
 // redcon connection via SetContext when the connection is accepted and is
 // handed to the command dispatcher on every command.
 //
-// Because redcon serves each connection on its own goroutine and invokes the
-// command callback strictly one command at a time (see ServeConn in the
-// design's algorithm 4), the fields below are only ever read or written from
-// that single serving goroutine. No additional synchronization is required as
-// long as the proxy does not introduce concurrency within a connection.
+// The fields below are only ever read or written from the connection's serving
+// goroutine. In pipeline-window mode (window.go) each command instead runs on its
+// own Conn produced by fork, so commands running concurrently never share one; the
+// serving goroutine copies state changes back with adopt, and only after a barrier
+// command, when nothing else is running.
 type Conn struct {
 	rc redcon.Conn
 
@@ -50,6 +50,33 @@ type Conn struct {
 	// replayed against a different instance can be rejected with
 	// "-ERR invalid cursor, restart scan".
 	instID string
+
+	// windowed is set once the connection has switched to pipeline-window mode;
+	// closeErr then records why the window ended, because redcon reports every
+	// detached connection as closed with its internal "detached" error.
+	windowed bool
+	closeErr error
+}
+
+// fork builds the Conn one command runs on inside a pipeline window: it copies the
+// connection state as of the command's arrival, writes its reply into rec, and
+// keeps its own error flag and class so concurrent commands label their metrics
+// independently.
+func (c *Conn) fork(rec *recorder) *Conn {
+	f := &Conn{
+		rc:     rec,
+		authed: c.authed,
+		db:     c.db,
+		instID: c.instID,
+	}
+	f.wrapped = observingConn{Conn: rec, errored: &f.errored, errClass: &f.errClass}
+	return f
+}
+
+// adopt copies the state a command changed (AUTH, SELECT) back from its forked Conn.
+func (c *Conn) adopt(f *Conn) {
+	c.authed = f.authed
+	c.db = f.db
 }
 
 // newConn builds the initial per-connection state. The connection starts
@@ -159,3 +186,6 @@ func (c *Conn) RemoteAddr() string {
 	}
 	return c.rc.RemoteAddr()
 }
+
+// Windowed reports whether the connection runs in pipeline-window mode.
+func (c *Conn) Windowed() bool { return c.windowed }

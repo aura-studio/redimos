@@ -23,6 +23,7 @@ package redimos
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -78,6 +79,17 @@ type Options struct {
 	// operator-provisioned table, in which case no table-level API is called. Set Table
 	// when enabling it.
 	AutoCreate bool
+
+	// PipelineWindow and PipelineShards enable pipeline-window mode, mirroring the
+	// cmd/redimos -pipeline-window / -pipeline-shards flags: a pipelined batch keeps up
+	// to PipelineWindow commands in flight and runs commands on different keys
+	// concurrently on PipelineShards per-connection workers, while replies keep their
+	// order and commands on the same key keep theirs. Writes to different keys may
+	// then become visible to other connections in a different order than sent. Both
+	// must be > 0 to enable it; the zero value keeps strictly serial execution.
+	// Valid ranges are [0,65536] and [0,1024].
+	PipelineWindow int
+	PipelineShards int
 }
 
 // NewClient builds an in-process redimos proxy over ddb and returns a
@@ -98,6 +110,10 @@ type Options struct {
 // client should no longer be used (and the caller typically also closes the redis
 // client, though closing the server already severs its conns).
 func NewClient(ddb *dynamodb.Client, opts Options) (*redis.Client, io.Closer, error) {
+	if err := server.ValidatePipeline("PipelineWindow", opts.PipelineWindow, "PipelineShards", opts.PipelineShards); err != nil {
+		return nil, nil, fmt.Errorf("redimos: %w", err)
+	}
+
 	// Optional: create the table with redimo's schema if missing, or verify an existing
 	// table's schema is compatible, BEFORE anything else — mirroring the CLI
 	// -auto-create-table flag. Off by default, so a bare embedding touches no
@@ -169,6 +185,9 @@ func NewClient(ddb *dynamodb.Client, opts Options) (*redis.Client, io.Closer, er
 	srv := server.New(server.Options{
 		InstID:          instID,
 		MaxCommandBytes: opts.MaxCommandBytes,
+		PipelineWindow:  opts.PipelineWindow,
+		PipelineShards:  opts.PipelineShards,
+		ShardKey:        command.ShardKeyFunc(router.Table),
 	}, dispatcher)
 
 	c := &inProcessCloser{}

@@ -27,6 +27,7 @@ import (
 	"github.com/aura-studio/redimos/v2/internal/storage"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/prometheus/client_golang/prometheus"
@@ -129,6 +130,18 @@ func run(cfg appConfig) error {
 					}, nil
 				},
 			),
+		))
+	}
+
+	if cfg.pipelineWindow > 0 && cfg.pipelineShards > 0 {
+		// Window mode issues many DynamoDB calls at once. The SDK keeps only 10 idle
+		// connections per host by default, so most concurrent calls would open a new
+		// TCP+TLS connection and drop it afterwards; keep enough idle ones to reuse.
+		loadOpts = append(loadOpts, config.WithHTTPClient(
+			awshttp.NewBuildableClient().WithTransportOptions(func(t *http.Transport) {
+				t.MaxIdleConns = 256
+				t.MaxIdleConnsPerHost = 256
+			}),
 		))
 	}
 
@@ -295,7 +308,14 @@ func run(cfg appConfig) error {
 		// PII-safe structured request logging (JSON to stderr): validated at startup.
 		dispatcher = dispatcher.WithRequestLog(slog.New(slog.NewJSONHandler(os.Stderr, nil)), level)
 	}
-	srv := server.New(server.Options{Addr: cfg.addr, InstID: instID, MaxCommandBytes: cfg.maxCommandBytes}, dispatcher)
+	srv := server.New(server.Options{
+		Addr:            cfg.addr,
+		InstID:          instID,
+		MaxCommandBytes: cfg.maxCommandBytes,
+		PipelineWindow:  cfg.pipelineWindow,
+		PipelineShards:  cfg.pipelineShards,
+		ShardKey:        command.ShardKeyFunc(router.Table),
+	}, dispatcher)
 
 	// Start the background reclaimers on a detached context so a shutdown signal
 	// does not abort in-flight deletions; they are drained by the explicit Stop

@@ -10,3 +10,6 @@ go.work
 go.work.sum
 vendor/
 .DS_Store
+
+# Kiro spec workspace (local only)
+.kiro/

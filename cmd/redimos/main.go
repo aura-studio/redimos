@@ -22,6 +22,7 @@ import (
 	"github.com/aura-studio/redimos/v2/internal/meta"
 	"github.com/aura-studio/redimos/v2/internal/metrics"
 	"github.com/aura-studio/redimos/v2/internal/scan"
+	"github.com/aura-studio/redimos/v2/internal/server"
 )
 
 // appConfig holds the parsed command-line configuration consumed by the
@@ -37,6 +38,9 @@ type appConfig struct {
 	maxCommandBytes     int    // reject a single command larger than this (0 disables)
 
 	commandTimeout time.Duration // per-command deadline bounding its backend calls (0 disables)
+
+	pipelineWindow int // in-flight commands per pipelining connection (0 disables)
+	pipelineShards int // per-connection key-hashed workers (0 disables)
 
 	// DynamoDB / storage.
 	table       string // DynamoDB table name
@@ -89,6 +93,8 @@ func parseFlags() appConfig {
 	flag.IntVar(&c.maxCollectionResult, "max-collection-result", 0, "reject a whole-collection reply/operand (HGETALL/SMEMBERS/...) with more than N members (0 disables)")
 	flag.IntVar(&c.maxCommandBytes, "max-command-bytes", 0, "reject a single command whose raw wire size exceeds N bytes (0 disables)")
 	flag.DurationVar(&c.commandTimeout, "command-timeout", 0, "per-command deadline bounding its DynamoDB calls; a command exceeding it is cancelled and replies an error (0 disables)")
+	flag.IntVar(&c.pipelineWindow, "pipeline-window", server.DefaultPipelineWindow, "max commands of one pipelining connection in flight at once; commands on different keys run concurrently (0 disables: strictly serial)")
+	flag.IntVar(&c.pipelineShards, "pipeline-shards", server.DefaultPipelineShards, "per-connection workers that commands on different keys are hashed onto (0 disables: strictly serial)")
 
 	flag.StringVar(&c.table, "table", "redis-data", "DynamoDB single-table name")
 	flag.StringVar(&c.consistency, "consistency", "strong", "default read consistency: strong|eventual")
@@ -170,6 +176,9 @@ func validateConfig(cfg appConfig) error {
 	}
 	if cfg.commandTimeout < 0 {
 		return fmt.Errorf("-command-timeout must be >= 0, got %s", cfg.commandTimeout)
+	}
+	if err := server.ValidatePipeline("-pipeline-window", cfg.pipelineWindow, "-pipeline-shards", cfg.pipelineShards); err != nil {
+		return err
 	}
 	if cfg.databases < 1 {
 		return fmt.Errorf("-databases must be >= 1, got %d", cfg.databases)
