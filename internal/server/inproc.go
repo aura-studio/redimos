@@ -44,7 +44,21 @@ type oneShotListener struct {
 }
 
 func newOneShotListener(conn net.Conn) *oneShotListener {
-	return &oneShotListener{conn: conn, closeCh: make(chan struct{})}
+	l := &oneShotListener{closeCh: make(chan struct{})}
+	l.conn = &oneShotConn{Conn: conn, listener: l}
+	return l
+}
+
+// Closing the only connection also releases the listener's parked Accept.
+type oneShotConn struct {
+	net.Conn
+	listener *oneShotListener
+}
+
+func (c *oneShotConn) Close() error {
+	err := c.Conn.Close()
+	_ = c.listener.Close()
+	return err
 }
 
 // Accept returns the wrapped conn on the first call. On every later call it blocks

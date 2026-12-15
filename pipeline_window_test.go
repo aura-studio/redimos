@@ -2,8 +2,10 @@ package redimos_test
 
 import (
 	"context"
+	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,26 +14,53 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+type pipelineHTTPClient struct {
+	inner interface {
+		Do(*http.Request) (*http.Response, error)
+	}
+	delay   time.Duration
+	current atomic.Int64
+	max     atomic.Int64
+}
+
+func (c *pipelineHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	n := c.current.Add(1)
+	defer c.current.Add(-1)
+	for {
+		max := c.max.Load()
+		if n <= max || c.max.CompareAndSwap(max, n) {
+			break
+		}
+	}
+	time.Sleep(c.delay)
+	return c.inner.Do(req)
+}
+
 // Out-of-range pipeline settings are rejected before anything is built, so this
 // needs no DynamoDB.
 func TestNewClientRejectsBadPipelineOptions(t *testing.T) {
 	ddb := dynamodb.New(dynamodb.Options{Region: "us-east-1"})
-	bad := []redimos.Options{
-		{PipelineWindow: -1, PipelineShards: 4},
-		{PipelineWindow: 8, PipelineShards: -1},
-		{PipelineWindow: 65537, PipelineShards: 4},
-		{PipelineWindow: 8, PipelineShards: 1025},
+	bad := []struct {
+		name string
+		opts redimos.Options
+		want string
+	}{
+		{"negative window", redimos.Options{PipelineWindow: -1, PipelineShards: 4}, "PipelineWindow must be in [0,65536], got -1"},
+		{"negative shards", redimos.Options{PipelineWindow: 8, PipelineShards: -1}, "PipelineShards must be in [0,1024], got -1"},
+		{"window above maximum", redimos.Options{PipelineWindow: 65537, PipelineShards: 4}, "PipelineWindow must be in [0,65536], got 65537"},
+		{"shards above maximum", redimos.Options{PipelineWindow: 8, PipelineShards: 1025}, "PipelineShards must be in [0,1024], got 1025"},
 	}
-	for _, o := range bad {
-		_, closer, err := redimos.NewClient(ddb, o)
-		if err == nil {
-			_ = closer.Close()
-			t.Errorf("window=%d shards=%d: want an error", o.PipelineWindow, o.PipelineShards)
-			continue
-		}
-		if !strings.Contains(err.Error(), "Pipeline") {
-			t.Errorf("window=%d shards=%d: error %q does not name the option", o.PipelineWindow, o.PipelineShards, err)
-		}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			_, closer, err := redimos.NewClient(ddb, tc.opts)
+			if err == nil {
+				_ = closer.Close()
+				t.Fatal("want an error")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not contain %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -39,9 +68,14 @@ func TestNewClientRejectsBadPipelineOptions(t *testing.T) {
 // results with window mode on as with the zero-value (serial) Options.
 func TestNewClientPipelineWindow(t *testing.T) {
 	endpoint, table := ddbEndpoint(t)
-	ddb := newDDB(t, endpoint)
 
-	run := func(o redimos.Options, ns string) []string {
+	run := func(o redimos.Options, ns string) ([]string, int64) {
+		base := newDDB(t, endpoint)
+		ddbOpts := base.Options()
+		httpClient := &pipelineHTTPClient{inner: ddbOpts.HTTPClient, delay: 20 * time.Millisecond}
+		ddbOpts.HTTPClient = httpClient
+		ddb := dynamodb.New(ddbOpts)
+
 		o.Table = table
 		o.AutoCreate = true
 		client, closer, err := redimos.NewClient(ddb, o)
@@ -51,6 +85,7 @@ func TestNewClientPipelineWindow(t *testing.T) {
 		defer closer.Close()
 		defer client.Close()
 
+		httpClient.max.Store(0)
 		ctx := context.Background()
 		k := func(i int) string { return ns + strconv.Itoa(i%5) }
 		// Kept small: serially, a few dozen DynamoDB round trips already exceed
@@ -77,12 +112,18 @@ func TestNewClientPipelineWindow(t *testing.T) {
 		for i, c := range cmds {
 			out[i] = strings.ReplaceAll(c.String(), ns, "")
 		}
-		return out
+		return out, httpClient.max.Load()
 	}
 
 	stamp := time.Now().Format("150405.000000")
-	serial := run(redimos.Options{}, "pw-serial:"+stamp+":")
-	windowed := run(redimos.Options{PipelineWindow: 16, PipelineShards: 4}, "pw-window:"+stamp+":")
+	serial, serialMax := run(redimos.Options{}, "pw-serial:"+stamp+":")
+	windowed, windowMax := run(redimos.Options{PipelineWindow: 16, PipelineShards: 4}, "pw-window:"+stamp+":")
+	if serialMax != 1 {
+		t.Errorf("serial pipeline had %d concurrent DynamoDB requests, want 1", serialMax)
+	}
+	if windowMax < 2 {
+		t.Errorf("window pipeline had %d concurrent DynamoDB requests, want at least 2", windowMax)
+	}
 	if len(serial) != len(windowed) {
 		t.Fatalf("reply counts differ: %d vs %d", len(serial), len(windowed))
 	}

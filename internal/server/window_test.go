@@ -123,10 +123,16 @@ type probe struct {
 	maxKey   int
 	spans    map[int][2]time.Time
 	barrier  map[int]bool
+	names    map[int]string
 }
 
 func newProbe() *probe {
-	return &probe{perKey: map[string]int{}, spans: map[int][2]time.Time{}, barrier: map[int]bool{}}
+	return &probe{
+		perKey:  map[string]int{},
+		spans:   map[int][2]time.Time{},
+		barrier: map[int]bool{},
+		names:   map[int]string{},
+	}
 }
 
 func probeShardKey(args [][]byte) ([]byte, bool) {
@@ -144,10 +150,14 @@ func (p *probe) Dispatch(_ context.Context, c *Conn, args [][]byte) {
 		return
 	}
 	key := ""
+	label := name
 	var ms int
 	if name == "SLEEP" {
 		key = string(args[1])
+		label = key
 		ms, _ = strconv.Atoi(string(args[2]))
+	} else if len(args) > 1 {
+		label = name + ":" + string(args[1])
 	}
 
 	p.mu.Lock()
@@ -164,6 +174,7 @@ func (p *probe) Dispatch(_ context.Context, c *Conn, args [][]byte) {
 		}
 	}
 	p.barrier[n] = name != "SLEEP"
+	p.names[n] = label
 	start := time.Now()
 	p.mu.Unlock()
 
@@ -299,23 +310,39 @@ func TestWindowBarrierIsolation(t *testing.T) {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	var bar int
-	for n, isBar := range p.barrier {
-		if isBar {
-			bar = n
+	if len(p.spans) != 13 {
+		t.Fatalf("completed %d commands, want 13", len(p.spans))
+	}
+	byName := make(map[string][2]time.Time, len(p.spans))
+	for n, name := range p.names {
+		sp, ok := p.spans[n]
+		if !ok {
+			t.Fatalf("command %s started but has no completion span", name)
+		}
+		byName[name] = sp
+	}
+	bar, ok := byName["BAR:x"]
+	if !ok {
+		t.Fatal("barrier did not run")
+	}
+	for i := 0; i < 6; i++ {
+		name := fmt.Sprintf("a%d", i)
+		sp, ok := byName[name]
+		if !ok {
+			t.Fatalf("pre-barrier command %s did not run", name)
+		}
+		if sp[1].After(bar[0]) {
+			t.Fatalf("pre-barrier command %s ended at %v, after BAR started at %v", name, sp[1], bar[0])
 		}
 	}
-	bs := p.spans[bar]
-	for n, sp := range p.spans {
-		if n == bar {
-			continue
+	for i := 0; i < 6; i++ {
+		name := fmt.Sprintf("b%d", i)
+		sp, ok := byName[name]
+		if !ok {
+			t.Fatalf("post-barrier command %s did not run", name)
 		}
-		// Every other command either ended before the barrier started or started
-		// after it ended.
-		endedBefore := !sp[1].After(bs[0])
-		startedAfter := !sp[0].Before(bs[1])
-		if !endedBefore && !startedAfter {
-			t.Fatalf("command %d [%v,%v] overlaps barrier [%v,%v]", n, sp[0], sp[1], bs[0], bs[1])
+		if sp[0].Before(bar[1]) {
+			t.Fatalf("post-barrier command %s started at %v, before BAR ended at %v", name, sp[0], bar[1])
 		}
 	}
 }
@@ -338,25 +365,45 @@ func TestWindowHeadCommitsEarly(t *testing.T) {
 }
 
 func TestWindowBackpressure(t *testing.T) {
-	p := newProbe()
 	const w = 4
-	_, addr := startWindowServer(t, p, w, 16, 0)
+	const extra = 2
+	keys := keysOnDistinctShards(t, w+extra, w+extra)
+	d := newGatedDispatcher(keys)
+	_, addr := startWindowServer(t, d, w, w+extra, 0)
+	t.Cleanup(d.releaseAll)
 	c, r := dial(t, addr)
 
 	var buf []byte
-	for i := 0; i < 32; i++ {
-		buf = append(buf, encode("SLEEP", fmt.Sprintf("k%d", i), "5")...)
+	for _, key := range keys {
+		buf = append(buf, encode("SLEEP", key, "0")...)
 	}
 	if _, err := c.Write(buf); err != nil {
 		t.Fatal(err)
 	}
-	readLines(t, r, 32)
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.maxIn > w {
-		t.Fatalf("max in flight %d exceeds window %d", p.maxIn, w)
+	// Exactly the first W arrivals occupy the full window. The (W+1)-th command
+	// is already in the same client write, but cannot even enter Dispatch.
+	d.waitStarts(t, keys[:w])
+	d.assertNoStart(t, "window full")
+
+	// Committing the head releases one slot, not all W slots. The next arrival
+	// starts, while the command behind it remains excluded from Dispatch.
+	d.release(keys[0])
+	if got := readLines(t, r, 1)[0]; got != "+"+keys[0] {
+		t.Fatalf("head reply = %q, want +%s", got, keys[0])
 	}
+	d.waitStarts(t, keys[w:w+1])
+	d.assertNoStart(t, "one committed head must restore exactly one slot")
+
+	d.releaseAll()
+	got := readLines(t, r, len(keys)-1)
+	for i, line := range got {
+		if want := "+" + keys[i+1]; line != want {
+			t.Fatalf("reply %d = %q, want %q", i+1, line, want)
+		}
+	}
+	d.waitFinished(t, keys)
+	d.assertExactlyOnce(t, keys)
 }
 
 func TestWindowAcrossReadsAndMaxBytes(t *testing.T) {

@@ -46,6 +46,28 @@ func isAddrInUse(err error) bool {
 	return false
 }
 
+// Pipeline windows need more reusable DynamoDB connections than the SDK default.
+func pipelineHTTPClient(window, shards int) *awshttp.BuildableClient {
+	if window <= 0 || shards <= 0 {
+		return nil
+	}
+	return awshttp.NewBuildableClient().WithTransportOptions(func(t *http.Transport) {
+		t.MaxIdleConns = 256
+		t.MaxIdleConnsPerHost = 256
+	})
+}
+
+func (c appConfig) serverOptions(instID string, shardKey func([][]byte) ([]byte, bool)) server.Options {
+	return server.Options{
+		Addr:            c.addr,
+		InstID:          instID,
+		MaxCommandBytes: c.maxCommandBytes,
+		PipelineWindow:  c.pipelineWindow,
+		PipelineShards:  c.pipelineShards,
+		ShardKey:        shardKey,
+	}
+}
+
 // run performs the full assembly and blocks serving until a shutdown signal is
 // received, then tears everything down cleanly. It returns a non-nil error only
 // for a fatal startup failure.
@@ -133,16 +155,8 @@ func run(cfg appConfig) error {
 		))
 	}
 
-	if cfg.pipelineWindow > 0 && cfg.pipelineShards > 0 {
-		// Window mode issues many DynamoDB calls at once. The SDK keeps only 10 idle
-		// connections per host by default, so most concurrent calls would open a new
-		// TCP+TLS connection and drop it afterwards; keep enough idle ones to reuse.
-		loadOpts = append(loadOpts, config.WithHTTPClient(
-			awshttp.NewBuildableClient().WithTransportOptions(func(t *http.Transport) {
-				t.MaxIdleConns = 256
-				t.MaxIdleConnsPerHost = 256
-			}),
-		))
+	if client := pipelineHTTPClient(cfg.pipelineWindow, cfg.pipelineShards); client != nil {
+		loadOpts = append(loadOpts, config.WithHTTPClient(client))
 	}
 
 	awsCfg, err := config.LoadDefaultConfig(ctx, loadOpts...)
@@ -308,14 +322,7 @@ func run(cfg appConfig) error {
 		// PII-safe structured request logging (JSON to stderr): validated at startup.
 		dispatcher = dispatcher.WithRequestLog(slog.New(slog.NewJSONHandler(os.Stderr, nil)), level)
 	}
-	srv := server.New(server.Options{
-		Addr:            cfg.addr,
-		InstID:          instID,
-		MaxCommandBytes: cfg.maxCommandBytes,
-		PipelineWindow:  cfg.pipelineWindow,
-		PipelineShards:  cfg.pipelineShards,
-		ShardKey:        command.ShardKeyFunc(router.Table),
-	}, dispatcher)
+	srv := server.New(cfg.serverOptions(instID, command.ShardKeyFunc(router.Table)), dispatcher)
 
 	// Start the background reclaimers on a detached context so a shutdown signal
 	// does not abort in-flight deletions; they are drained by the explicit Stop

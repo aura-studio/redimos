@@ -1,9 +1,11 @@
 package redimos_test
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
 
@@ -23,13 +25,16 @@ import (
 //	REDIMOS_DDB_ENDPOINT  DynamoDB Local endpoint (e.g. http://host.docker.internal:8000)
 //	REDIMOS_DDB_TABLE     table name (v1: redis-data-v1 [S keys]; v2: redis-data [B keys])
 //
-// Under the docker harness both are set. Without them the suite is skipped, keeping
-// the regression gate green with no network.
+// Without them the suite skips locally; REDIMOS_REQUIRE_DDB=1 turns that skip into
+// a failure so CI cannot pass with the DynamoDB environment accidentally missing.
 func ddbEndpoint(t *testing.T) (endpoint, table string) {
 	t.Helper()
 	endpoint = os.Getenv("REDIMOS_DDB_ENDPOINT")
 	table = os.Getenv("REDIMOS_DDB_TABLE")
 	if endpoint == "" || table == "" {
+		if os.Getenv("REDIMOS_REQUIRE_DDB") == "1" {
+			t.Fatal("REDIMOS_DDB_ENDPOINT and REDIMOS_DDB_TABLE are required")
+		}
 		t.Skip("REDIMOS_DDB_ENDPOINT / REDIMOS_DDB_TABLE not set; skipping in-process embedding test")
 	}
 	return endpoint, table
@@ -173,33 +178,34 @@ func TestInProcessClient_SynchronousDelete(t *testing.T) {
 	}
 }
 
-// TestInProcessClient_NoGoroutineLeak verifies the embedding starts no background
-// goroutines beyond the per-connection serving goroutines, and that Close ends those:
-// NumGoroutine returns to (approximately) its pre-construction baseline after Close.
+// TestInProcessClient_NoGoroutineLeak verifies that Close ends every per-connection
+// serving goroutine without relying on unrelated goroutines left by earlier tests.
 func TestInProcessClient_NoGoroutineLeak(t *testing.T) {
 	endpoint, table := ddbEndpoint(t)
 	ddb := newDDB(t, endpoint)
 
-	runtime.GC()
-	base := runtime.NumGoroutine()
-
-	client, closer, err := redimos.NewClient(ddb, redimos.Options{Table: table})
+	client, closer, err := redimos.NewClient(ddb, redimos.Options{Table: table, PipelineWindow: 16, PipelineShards: 4})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
 
 	ctx := context.Background()
 	key := "inproc:leak:" + time.Now().Format("150405.000")
-	// Drive a few commands so the client actually dials (spawning ServeConn goroutines).
 	for i := 0; i < 3; i++ {
 		if err := client.Set(ctx, key, "v", 0).Err(); err != nil {
 			t.Fatalf("SET: %v", err)
 		}
 	}
+	if _, err := client.Pipelined(ctx, func(p redis.Pipeliner) error {
+		for i := 0; i < 8; i++ {
+			p.Set(ctx, key+strconv.Itoa(i), "v", 0)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Pipelined: %v", err)
+	}
 	client.Del(ctx, key)
 
-	// Close the client (returns pooled conns) then the embedding (closes server-side
-	// conns, ending every ServeConn goroutine at EOF).
 	if err := client.Close(); err != nil {
 		t.Fatalf("client.Close: %v", err)
 	}
@@ -207,18 +213,19 @@ func TestInProcessClient_NoGoroutineLeak(t *testing.T) {
 		t.Fatalf("closer.Close: %v", err)
 	}
 
-	// Allow the serving goroutines to observe EOF and unwind.
 	deadline := time.Now().Add(5 * time.Second)
-	var now int
 	for time.Now().Before(deadline) {
-		runtime.GC()
-		now = runtime.NumGoroutine()
-		if now <= base+2 { // small slack for runtime/GC bookkeeping goroutines
+		stacks := make([]byte, 1<<20)
+		n := runtime.Stack(stacks, true)
+		stacks = stacks[:n]
+		if bytes.Count(stacks, []byte("internal/server.(*Server).ServeConn(")) == 0 {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("goroutine leak: baseline %d, after Close %d (want <= %d)", base, now, base+2)
+	stacks := make([]byte, 1<<20)
+	n := runtime.Stack(stacks, true)
+	t.Fatalf("ServeConn goroutines still running after Close:\n%s", stacks[:n])
 }
 
 // TestInProcessClient_Pipelining proves the buffered in-memory conn supports go-redis
