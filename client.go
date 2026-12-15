@@ -53,6 +53,11 @@ type Options struct {
 	// "strong".
 	Consistency string
 
+	// CounterMode selects the String and Hash integer counter implementation: "cas"
+	// (the default) uses conditional writes, while "native" uses DynamoDB-native
+	// integer increments. Empty selects "cas"; any other value is rejected.
+	CounterMode string
+
 	// MultiDB permits SELECT of a non-zero logical DB index (mapping keys to a
 	// "d{n}:" pk prefix). When false, any non-zero SELECT is rejected exactly as the
 	// TCP proxy rejects it.
@@ -110,6 +115,10 @@ type Options struct {
 // client should no longer be used (and the caller typically also closes the redis
 // client, though closing the server already severs its conns).
 func NewClient(ddb *dynamodb.Client, opts Options) (*redis.Client, io.Closer, error) {
+	counterMode := storage.NormalizeCounterMode(storage.CounterMode(opts.CounterMode))
+	if err := storage.ValidateCounterMode("Options.CounterMode", counterMode); err != nil {
+		return nil, nil, fmt.Errorf("redimos: %w", err)
+	}
 	if err := server.ValidatePipeline("PipelineWindow", opts.PipelineWindow, "PipelineShards", opts.PipelineShards); err != nil {
 		return nil, nil, fmt.Errorf("redimos: %w", err)
 	}
@@ -127,6 +136,7 @@ func NewClient(ddb *dynamodb.Client, opts Options) (*redis.Client, io.Closer, er
 	// --- storage: redimo-backed Store over the caller's DynamoDB client ---------
 	store := storage.New(ddb, storage.Options{
 		TableName:            opts.Table,
+		CounterMode:          counterMode,
 		EventuallyConsistent: strings.EqualFold(opts.Consistency, "eventual"),
 	})
 

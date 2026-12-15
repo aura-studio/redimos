@@ -175,6 +175,24 @@ func (t *throttleStore) GetString(ctx context.Context, pk string) ([]byte, bool,
 	return val, found, t.obs(err)
 }
 
+func (t *throttleStore) GetStringState(ctx context.Context, pk string) (StringValueState, error) {
+	inner, ok := t.inner.(StringRMWStore)
+	if !ok {
+		return StringValueState{}, fmt.Errorf("storage does not preserve String value state")
+	}
+	state, err := inner.GetStringState(ctx, pk)
+	return state, t.obs(err)
+}
+
+func (t *throttleStore) SetStringIfStateEquals(ctx context.Context, pk string, newVal []byte, old StringValueState) (bool, error) {
+	inner, ok := t.inner.(StringRMWStore)
+	if !ok {
+		return false, fmt.Errorf("storage does not preserve String value state")
+	}
+	written, err := inner.SetStringIfStateEquals(ctx, pk, newVal, old)
+	return written, t.obs(err)
+}
+
 func (t *throttleStore) MGetStrings(ctx context.Context, pks []string) (map[string][]byte, error) {
 	vals, err := t.inner.MGetStrings(ctx, pks)
 	return vals, t.obs(err)
@@ -403,4 +421,3 @@ func (t *throttleStore) HScan(ctx context.Context, pk string, lek map[string]typ
 	fields, nextLEK, err := t.inner.HScan(ctx, pk, lek, limit)
 	return fields, nextLEK, t.obs(err)
 }
-

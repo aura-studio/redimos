@@ -20,6 +20,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 
 	redimo "github.com/aura-studio/redimo/v2"
@@ -128,6 +129,19 @@ type Meta struct {
 	Type  string // attribute t
 	Exp   int64  // attribute exp, epoch seconds; 0 = never expires
 	Count int64  // attribute cnt
+}
+
+// StringValueState retains both the logical bytes and original physical value.
+type StringValueState struct {
+	Bytes    []byte
+	Original redimo.ReturnValue
+	Exists   bool
+}
+
+// StringRMWStore preserves the physical value representation across String RMW.
+type StringRMWStore interface {
+	GetStringState(context.Context, string) (StringValueState, error)
+	SetStringIfStateEquals(context.Context, string, []byte, StringValueState) (bool, error)
 }
 
 // Store is the storage seam over the redimo fork v1.7. It currently exposes the
@@ -710,8 +724,47 @@ type Store interface {
 	HScan(ctx context.Context, pk string, lek map[string]types.AttributeValue, limit int32) (fields []HField, nextLEK map[string]types.AttributeValue, err error)
 }
 
+// CounterMode selects the String and Hash integer counter implementation.
+type CounterMode string
+
+const (
+	CounterModeCAS    CounterMode = "cas"
+	CounterModeNative CounterMode = "native"
+)
+
+// NormalizeCounterMode maps the zero value to the backwards-compatible CAS mode.
+func NormalizeCounterMode(mode CounterMode) CounterMode {
+	if mode == "" {
+		return CounterModeCAS
+	}
+	return mode
+}
+
+// ValidateCounterMode rejects implementations other than CAS and native ADD.
+func ValidateCounterMode(name string, mode CounterMode) error {
+	mode = NormalizeCounterMode(mode)
+	if mode != CounterModeCAS && mode != CounterModeNative {
+		return fmt.Errorf("%s must be cas|native, got %q", name, mode)
+	}
+	return nil
+}
+
+func scalarBytes(rv redimo.Value) []byte {
+	switch value := rv.ToAV().(type) {
+	case *types.AttributeValueMemberB:
+		return value.Value
+	case *types.AttributeValueMemberN:
+		return []byte(value.Value)
+	default:
+		return nil
+	}
+}
+
 // Options configures the redimo-backed Store.
 type Options struct {
+	// CounterMode selects CAS Binary counters (zero value) or native Number ADD.
+	CounterMode CounterMode
+
 	// TableName is the DynamoDB single-table name (e.g. "redis-data"). When empty
 	// the redimo default is used.
 	TableName string
@@ -769,6 +822,8 @@ type Options struct {
 type redimoStore struct {
 	client          redimo.Client
 	deleteBatchSize int
+	counterMode     CounterMode
+	native          *nativeCounters
 }
 
 // compile-time assertion that redimoStore satisfies Store.

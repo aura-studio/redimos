@@ -27,7 +27,7 @@ func (s *redimoStore) HScan(ctx context.Context, pk string, lek map[string]types
 
 	fields := make([]HField, 0, len(page))
 	for _, f := range page {
-		fields = append(fields, HField{Field: f.Field, Value: f.Value.Bytes()})
+		fields = append(fields, HField{Field: f.Field, Value: scalarBytes(f.Value)})
 	}
 
 	return fields, nextLEK, nil

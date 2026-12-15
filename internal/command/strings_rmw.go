@@ -122,25 +122,37 @@ func (r *Router) readCurrentString(ctx context.Context, pk string) (val []byte, 
 // A live non-String key yields base empty with wrongType=true; the caller lets the
 // subsequent EnsureType(TypeString) reject the write with WRONGTYPE rather than
 // treating it as an empty base.
-func (r *Router) readStringForRMW(ctx context.Context, pk string) (base, physVal []byte, physExists, wrongType bool, err error) {
+type stringRMWRead struct {
+	base       []byte
+	physVal    []byte
+	state      storage.StringValueState
+	physExists bool
+	wrongType  bool
+	typed      bool
+}
+
+func (r *Router) readStringForRMW(ctx context.Context, pk string) (stringRMWRead, error) {
 	m, ok, err := r.Storage.Meta.Load(ctx, pk)
 	if err != nil {
-		return nil, nil, false, false, err
+		return stringRMWRead{}, err
 	}
 	liveString := ok && !meta.IsExpired(m, r.now()) && m.Type == meta.TypeString
-	wrongType = ok && !meta.IsExpired(m, r.now()) && m.Type != meta.TypeString
+	read := stringRMWRead{wrongType: ok && !meta.IsExpired(m, r.now()) && m.Type != meta.TypeString}
 
-	v, has, err := r.Storage.Store.GetString(ctx, pk)
+	if typed, ok := r.Storage.Store.(storage.StringRMWStore); ok {
+		read.state, err = typed.GetStringState(ctx, pk)
+		read.typed = true
+		read.physVal, read.physExists = read.state.Bytes, read.state.Exists
+	} else {
+		read.physVal, read.physExists, err = r.Storage.Store.GetString(ctx, pk)
+	}
 	if err != nil {
-		return nil, nil, false, false, err
+		return stringRMWRead{}, err
 	}
-	physVal, physExists = v, has
-
-	if liveString && has {
-		base = v
+	if liveString && read.physExists {
+		read.base = read.physVal
 	}
-
-	return base, physVal, physExists, wrongType, nil
+	return read, nil
 }
 
 // rmwString runs the bounded compare-and-set read-modify-write loop shared by
@@ -156,7 +168,7 @@ func (r *Router) readStringForRMW(ctx context.Context, pk string) (base, physVal
 func (r *Router) rmwString(ctx context.Context, pk string, compute func(base []byte) ([]byte, error)) (newLen int, err error) {
 	var result int
 	err = storage.RetryCAS(ctx, func() (bool, error) {
-		base, physVal, physExists, wrongType, rerr := r.readStringForRMW(ctx, pk)
+		read, rerr := r.readStringForRMW(ctx, pk)
 		if rerr != nil {
 			return false, rerr
 		}
@@ -164,11 +176,11 @@ func (r *Router) rmwString(ctx context.Context, pk string, compute func(base []b
 		// value-size guard (Redis' APPEND/SETRANGE run checkType right after lookup,
 		// so a wrong-type key with an oversized value replies WRONGTYPE, not the
 		// size-limit error).
-		if wrongType {
+		if read.wrongType {
 			return false, meta.ErrWrongType
 		}
 
-		next, cerr := compute(base)
+		next, cerr := compute(read.base)
 		if cerr != nil {
 			return false, cerr
 		}
@@ -180,7 +192,13 @@ func (r *Router) rmwString(ctx context.Context, pk string, compute func(base []b
 			return false, eerr
 		}
 
-		ok, werr := r.Storage.Store.SetStringIfEquals(ctx, pk, next, physVal, physExists)
+		var ok bool
+		var werr error
+		if read.typed {
+			ok, werr = r.Storage.Store.(storage.StringRMWStore).SetStringIfStateEquals(ctx, pk, next, read.state)
+		} else {
+			ok, werr = r.Storage.Store.SetStringIfEquals(ctx, pk, next, read.physVal, read.physExists)
+		}
 		if werr != nil {
 			return false, werr
 		}

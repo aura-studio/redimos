@@ -3,17 +3,15 @@ package storage
 import (
 	"context"
 	"math"
-	"strconv"
 
 	redimo "github.com/aura-studio/redimo/v2"
 )
 
 // --- Hash data operations (task 13.1) --------------------------------------
 //
-// Field values are stored and read back as opaque binary (BytesValue / .Bytes()),
-// exactly like the String family, so HGET round-trips arbitrary bytes and the
-// HINCRBY/HINCRBYFLOAT read-modify-write can reconcile the numeric decimal form
-// with the same byte encoding HGET reads. Whole-partition reads
+// Ordinary field values are stored as opaque Binary attributes; native integer
+// counters use Number attributes, and scalarBytes exposes both as decimal bytes.
+// Whole-partition reads
 // (HGetAll/HKeys/HVals) exclude the reserved meta item (sk == redimo.MetaSK) so
 // it is never surfaced as a hash field.
 
@@ -51,7 +49,7 @@ func (s *redimoStore) HGet(ctx context.Context, pk, field string) ([]byte, bool,
 		return nil, false, err
 	}
 
-	return rv.Bytes(), true, nil
+	return scalarBytes(rv), true, nil
 }
 
 func (s *redimoStore) HMGet(ctx context.Context, pk string, fields []string) (map[string][]byte, error) {
@@ -69,7 +67,7 @@ func (s *redimoStore) HMGet(ctx context.Context, pk string, fields []string) (ma
 	out := make(map[string][]byte, len(rvs))
 	for f, rv := range rvs {
 		if !rv.Empty() {
-			out[f] = rv.Bytes()
+			out[f] = scalarBytes(rv)
 		}
 	}
 
@@ -88,7 +86,7 @@ func (s *redimoStore) HGetAll(ctx context.Context, pk string) ([]HField, error) 
 
 	out := make([]HField, 0, len(all))
 	for field, rv := range all {
-		out = append(out, HField{Field: field, Value: rv.Bytes()})
+		out = append(out, HField{Field: field, Value: scalarBytes(rv)})
 	}
 
 	return out, nil
@@ -151,10 +149,17 @@ func (s *redimoStore) HStrlen(ctx context.Context, pk, field string) (int, error
 		return 0, err
 	}
 
-	return len(rv.Bytes()), nil
+	return len(scalarBytes(rv)), nil
 }
 
 func (s *redimoStore) HIncrBy(ctx context.Context, pk, field string, delta int64) (newVal int64, isNew bool, err error) {
+	if s.counterMode == CounterModeNative && s.native != nil {
+		newVal, isNew, applied, err := s.native.addHash(ctx, pk, field, delta)
+		if err != nil || applied {
+			return newVal, isNew, err
+		}
+	}
+
 	// Read-modify-write reconciliation driven by a compare-and-set retry loop,
 	// mirroring the String INCR family (IncrBy): HGET the current binary field
 	// value, parse it as a Redis integer, apply the delta, and conditionally HSET
@@ -178,7 +183,7 @@ func (s *redimoStore) HIncrBy(ctx context.Context, pk, field string, delta int64
 			oldVal []byte
 		)
 		if existed {
-			oldVal = rv.Bytes()
+			oldVal = scalarBytes(rv)
 			cur, gerr = parseStoredInt(oldVal)
 			if gerr != nil {
 				return false, ErrHashNotInteger
@@ -190,7 +195,7 @@ func (s *redimoStore) HIncrBy(ctx context.Context, pk, field string, delta int64
 		}
 		next := cur + delta
 
-		ok, serr := cl.HSETCAS(pk, field, redimo.BytesValue{B: []byte(strconv.FormatInt(next, 10))}, redimo.BytesValue{B: oldVal}, existed)
+		ok, serr := cl.HSETCAS(pk, field, s.integerValue(next), originalScalar(rv, oldVal, existed), existed)
 		if serr != nil {
 			return false, serr
 		}
@@ -222,7 +227,7 @@ func (s *redimoStore) HIncrByFloat(ctx context.Context, pk, field string, delta 
 			oldVal []byte
 		)
 		if existed {
-			oldVal = rv.Bytes()
+			oldVal = scalarBytes(rv)
 			cur, gerr = parseStoredFloat(oldVal)
 			if gerr != nil {
 				return false, ErrHashNotFloat
@@ -237,7 +242,7 @@ func (s *redimoStore) HIncrByFloat(ctx context.Context, pk, field string, delta 
 		next := cur + delta
 
 		out := formatRedisFloat(next)
-		ok, serr := cl.HSETCAS(pk, field, redimo.BytesValue{B: out}, redimo.BytesValue{B: oldVal}, existed)
+		ok, serr := cl.HSETCAS(pk, field, redimo.BytesValue{B: out}, originalScalar(rv, oldVal, existed), existed)
 		if serr != nil {
 			return false, serr
 		}

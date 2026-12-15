@@ -111,7 +111,7 @@ Redis 的 key 与 value 是任意字节串（0x00–0xff）。redimos 各"位置
 
 | 位置 | 存储 | 字节对齐 |
 |---|---|---|
-| string 值 / hash 字段值 | DynamoDB Binary（`val`） | ✅ 256/256 |
+| string 值 / hash 字段值 | DynamoDB Binary / Number（`val`；普通写仍为 Binary，native 整数计数器可写 Number） | ✅ 256/256（Binary 原字节，Number 返回十进制文本） |
 | **key（pk）** | DynamoDB Binary | ✅ 256/256（v2.0.1 前仅 128/256 且碰撞） |
 | **hash 字段名 / set·zset 成员（sk）** | DynamoDB Binary + 保留前缀编码 | ✅ 256/256 |
 | **list 元素值** | DynamoDB Binary | ✅ 256/256 |
@@ -120,6 +120,7 @@ Redis 的 key 与 value 是任意字节串（0x00–0xff）。redimos 各"位置
 
 - Binary 排序键按**无符号字节序**排序，等于 Redis 的字典序（顺带保证 zset 等分值 tie-break、ZRANGEBYLEX 顺序正确）。
 - 空排序键（仅 String 值项用 `sk=""`）编码为保留标记 `0x00`，成员编码为 `0x01‖原始字节`；真实成员永不与该标记冲突，`""` 与 `/` 不再碰撞。
+- 两种计数器模式都读取 String/Hash 的 B/N：B 返回原字节，N 返回十进制文本。CAS 重试保留读到的原始 AttributeValue 作条件，不会把 N 错重建为 B；普通 `SET`/`HSET`/`GETSET`/`APPEND`/`SETRANGE` 仍写 B，native 的整数快路径及其 CAS 回退写 N，浮点自增仍写 B。
 
 ---
 
@@ -203,8 +204,10 @@ Redis 单线程串行执行，每条命令原子。redimos 把命令映射为多
 
 | 类别 | 命令 | 是否等同 Redis 3.2 |
 |---|---|---|
-| 单项读改写 | INCR/DECR/INCRBY/INCRBYFLOAT/APPEND/SETRANGE | ✅ 原子（CAS） |
-| hash 自增 | HINCRBY/HINCRBYFLOAT | ✅ 原子（HSETCAS，v1.2.0 起） |
+| 整数单项自增 | INCR/DECR/INCRBY/DECRBY | ✅ 原子（默认 CAS；native 可用条件 ADD，Binary 回退 CAS） |
+| 其他 String RMW | INCRBYFLOAT/APPEND/SETRANGE | ✅ 原子（CAS；浮点始终 Binary CAS，普通写仍 B） |
+| hash 整数自增 | HINCRBY | ✅ 原子（CAS 或 native 条件 ADD；`UPDATED_OLD` 精确判定新字段） |
+| hash 浮点自增 | HINCRBYFLOAT | ✅ 原子（Binary CAS） |
 | zset 分值自增 | ZINCRBY | ✅ 原子（DynamoDB 原生 ADD） |
 | 不同成员计数 | SADD/ZADD/HSET distinct | ✅ 稳态计数正确 |
 | **NX 条件写** | SET NX / SETNX | ✅ **原子（v1.9.0 起）**：单条条件 meta 写占位，并发只有一个"赢" |
@@ -212,6 +215,10 @@ Redis 单线程串行执行，每条命令原子。redimos 把命令映射为多
 | **计数 cnt** | SCARD / HLEN / ZCARD（集合/哈希/zset） | ✅ **精确（redimo v2.9.0 条件写,并发同元素恰一个赢）** |
 | 列表计数 | LLEN vs 实际元素（并发整表 RMW） | ❌ 背离（RMW 无版本守卫，非计数写问题） |
 | 删除竞态 | delete-on-empty、DEL+重建 | ❌ 非原子（Load→DeleteMeta + 异步回收） |
+
+**可选整数计数器**：`-counter-mode=cas|native` 与嵌入式 `Options.CounterMode` 控制该路径，默认/空值为 `cas`，非法值拒绝。native 只加速上表五条整数命令；其 ADD 允许值不存在，或要求现有值为 Number 且结果保持 int64 范围，不做旧值相等 CAS。Binary 整数回退严格解析的 CAS，native 下成功改写为 N；Hash 由 `UPDATED_OLD` 判定 `isNew`，仅新字段增加 HLEN/meta.cnt。浮点、Binary 回退和其他 RMW 仍可能 CAS，不能理解为所有条件写都消失。
+
+**上线/回滚**：先部署支持 N 的 `cas` 版本，再开启 native；产生 N 后只能回滚到 N-aware CAS 版本。native 快路径不承诺兼容任意外部写入的 Number。
 
 **SET NX / SETNX（v1.9.0 已收口）**：改用 redimo v2.0.2 的 `CreateTypeIfAbsent` —— 一条条件 `UpdateItem`（`attribute_not_exists(#t) OR #exp <= :now`）原子占住 meta 项，把"存在性判断 + 建类型"并成一步，消除了原先 `keyLive` 读 → 写之间的 TOCTOU 窗口。**实测**：30 轮 × 50 并发 SETNX 打同一新鲜键 → 每轮恰好一个 `:1`（与真 Redis 3.2 一致）；新鲜/同类型/异类型/过期键 21 项差分逐字节一致。残留仅一个崩溃窗口（占位成功后、写 value 前进程死掉 → 一个"活着的空串键"），非并发正确性问题,且与所有 redimos 写共用惰性回收兜底。
 

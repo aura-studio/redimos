@@ -9,13 +9,38 @@ import (
 	redimo "github.com/aura-studio/redimo/v2"
 )
 
+func originalScalar(rv redimo.ReturnValue, oldVal []byte, exists bool) redimo.Value {
+	if exists {
+		return rv
+	}
+	return redimo.BytesValue{B: oldVal}
+}
+
+func (s *redimoStore) integerValue(value int64) redimo.Value {
+	if s.counterMode == CounterModeNative {
+		return redimo.IntValue{I: value}
+	}
+	return redimo.BytesValue{B: []byte(strconv.FormatInt(value, 10))}
+}
+
 func (s *redimoStore) GetString(ctx context.Context, pk string) ([]byte, bool, error) {
 	rv, err := s.client.WithContext(ctx).GET(pk)
 	if err != nil || rv.Empty() {
 		return nil, false, err
 	}
 
-	return rv.Bytes(), true, nil
+	return scalarBytes(rv), true, nil
+}
+
+func (s *redimoStore) GetStringState(ctx context.Context, pk string) (StringValueState, error) {
+	rv, err := s.client.WithContext(ctx).GET(pk)
+	if err != nil {
+		return StringValueState{}, err
+	}
+	if rv.Empty() {
+		return StringValueState{}, nil
+	}
+	return StringValueState{Bytes: scalarBytes(rv), Original: rv, Exists: true}, nil
 }
 
 func (s *redimoStore) MGetStrings(ctx context.Context, pks []string) (map[string][]byte, error) {
@@ -35,7 +60,7 @@ func (s *redimoStore) MGetStrings(ctx context.Context, pks []string) (map[string
 	vals := make(map[string][]byte, len(rvs))
 	for pk, rv := range rvs {
 		if !rv.Empty() {
-			vals[pk] = rv.Bytes()
+			vals[pk] = scalarBytes(rv)
 		}
 	}
 
@@ -56,14 +81,25 @@ func (s *redimoStore) GetSetString(ctx context.Context, pk string, val []byte) (
 		return nil, false, err
 	}
 
-	return old.Bytes(), true, nil
+	return scalarBytes(old), true, nil
 }
 
 func (s *redimoStore) SetStringIfEquals(ctx context.Context, pk string, newVal, oldVal []byte, oldExists bool) (bool, error) {
 	return s.client.WithContext(ctx).SETCAS(pk, redimo.BytesValue{B: newVal}, redimo.BytesValue{B: oldVal}, oldExists)
 }
 
+func (s *redimoStore) SetStringIfStateEquals(ctx context.Context, pk string, newVal []byte, old StringValueState) (bool, error) {
+	return s.client.WithContext(ctx).SETCAS(pk, redimo.BytesValue{B: newVal}, originalScalar(old.Original, old.Bytes, old.Exists), old.Exists)
+}
+
 func (s *redimoStore) IncrBy(ctx context.Context, pk string, delta int64) (newVal int64, err error) {
+	if s.counterMode == CounterModeNative && s.native != nil {
+		newVal, applied, err := s.native.addString(ctx, pk, delta)
+		if err != nil || applied {
+			return newVal, err
+		}
+	}
+
 	// Read-modify-write reconciliation (see the Store interface doc): read the
 	// current binary value, parse it as a Redis integer, apply the delta, and store
 	// the decimal result back as the same binary attribute GET reads. The write is
@@ -84,7 +120,7 @@ func (s *redimoStore) IncrBy(ctx context.Context, pk string, delta int64) (newVa
 		oldExists := !rv.Empty()
 		var oldVal []byte
 		if oldExists {
-			oldVal = rv.Bytes()
+			oldVal = scalarBytes(rv)
 			cur, gerr = parseStoredInt(oldVal)
 			if gerr != nil {
 				return false, gerr
@@ -96,7 +132,7 @@ func (s *redimoStore) IncrBy(ctx context.Context, pk string, delta int64) (newVa
 		}
 		next := cur + delta
 
-		ok, serr := cl.SETCAS(pk, redimo.BytesValue{B: []byte(strconv.FormatInt(next, 10))}, redimo.BytesValue{B: oldVal}, oldExists)
+		ok, serr := cl.SETCAS(pk, s.integerValue(next), originalScalar(rv, oldVal, oldExists), oldExists)
 		if serr != nil {
 			return false, serr
 		}
@@ -125,7 +161,7 @@ func (s *redimoStore) IncrByFloat(ctx context.Context, pk string, delta float64)
 		oldExists := !rv.Empty()
 		var oldVal []byte
 		if oldExists {
-			oldVal = rv.Bytes()
+			oldVal = scalarBytes(rv)
 			cur, gerr = parseStoredFloat(oldVal)
 			if gerr != nil {
 				return false, gerr
@@ -138,7 +174,7 @@ func (s *redimoStore) IncrByFloat(ctx context.Context, pk string, delta float64)
 		}
 
 		out := formatRedisFloat(next)
-		ok, serr := cl.SETCAS(pk, redimo.BytesValue{B: out}, redimo.BytesValue{B: oldVal}, oldExists)
+		ok, serr := cl.SETCAS(pk, redimo.BytesValue{B: out}, originalScalar(rv, oldVal, oldExists), oldExists)
 		if serr != nil {
 			return false, serr
 		}

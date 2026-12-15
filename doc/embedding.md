@@ -77,6 +77,7 @@ strongly-consistent proxy over the redimo default table.
 | --- | --- | --- |
 | `Table` | DynamoDB single-table name. | redimo default table |
 | `Consistency` | `"strong"` (reads its own writes, like Redis) or `"eventual"`. | `"strong"` |
+| `CounterMode` | `"cas"` or `"native"` String/Hash integer counters; empty selects `"cas"`. Any other non-empty value is rejected during construction. | `""` (`"cas"`) |
 | `MultiDB` | Permit `SELECT` of a non-zero DB index (keys map to a `d{n}:` prefix). | `false` |
 | `Databases` | Logical DB count `SELECT` accepts when `MultiDB` is set: valid index `[0, Databases)`. | `16` |
 | `MaxCollectionResult` | Cap members a whole-collection reply (HGETALL/SMEMBERS/LRANGE/…) may materialize; `0` disables. | `0` |
@@ -84,6 +85,27 @@ strongly-consistent proxy over the redimo default table.
 | `AutoCreateTable` | Create the table with redimo's schema if missing, else verify an existing table is redimo-compatible, before returning (mirrors the CLI `-auto-create-table`; needs `dynamodb:DescribeTable`+`CreateTable`). | `false` |
 | `PipelineWindow` | Max commands of one pipelining connection in flight at once (mirrors `-pipeline-window`); range `[0, 65536]`, `0` keeps strictly serial execution. | `0` |
 | `PipelineShards` | Per-connection workers that commands on different keys are hashed onto (mirrors `-pipeline-shards`); range `[0, 1024]`, `0` keeps strictly serial execution. | `0` |
+
+### Counter modes
+
+`CounterMode` is scoped to this Store. Empty and `"cas"` preserve the existing
+Binary CAS behavior; any non-empty value other than `"cas"` or `"native"` is
+rejected before serving resources are created. `"native"` accelerates only INCR,
+DECR, INCRBY, DECRBY, and HINCRBY. Its DynamoDB `ADD` condition permits an absent
+value, or requires Number type and an int64-safe result range; it is not an
+old-value equality CAS. `UPDATED_OLD` supplies Hash field existence so HLEN and
+`meta.cnt` increase only when HINCRBY creates a field.
+
+Binary integers use the strict CAS fallback and are written back as Number on
+success in native mode. Both modes read Binary (`B`) and Number (`N`), while
+ordinary SET/HSET/GETSET/APPEND/SETRANGE writes remain Binary. INCRBYFLOAT and
+HINCRBYFLOAT always remain Binary CAS, and other RMW paths can still use CAS;
+native does not eliminate all conditional writes. The native fast-path contract
+covers redimos-produced integer Number values, not arbitrary external Numbers.
+
+Deploy the N-aware build in CAS mode before enabling native. After native mode
+has produced Number values, roll back only to an N-aware CAS build, never to a
+Binary-only version.
 
 ### Pipeline window mode
 

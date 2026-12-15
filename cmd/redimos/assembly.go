@@ -226,6 +226,7 @@ func run(cfg appConfig) error {
 
 	store := storage.New(ddb, storage.Options{
 		TableName:            cfg.table,
+		CounterMode:          storage.CounterMode(cfg.counterMode),
 		EventuallyConsistent: strings.EqualFold(cfg.consistency, "eventual"),
 		DeleteBatchSize:      cfg.deleteBatch,
 		OnThrottle:           onThrottle,

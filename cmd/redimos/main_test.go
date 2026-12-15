@@ -4,6 +4,7 @@ import (
 	"flag"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -39,6 +40,43 @@ func TestPipelineFlagDefaultsAndParsing(t *testing.T) {
 			t.Fatalf("parsed window %d, shards %d; want 32, 8", cfg.pipelineWindow, cfg.pipelineShards)
 		}
 	})
+}
+
+func TestCounterModeFlagDefaultsAndParsing(t *testing.T) {
+	cfg := parseTestFlags(t)
+	if cfg.counterMode != "cas" {
+		t.Fatalf("default counter mode = %q; want cas", cfg.counterMode)
+	}
+	if err := validateConfig(cfg); err != nil {
+		t.Fatalf("default config: %v", err)
+	}
+
+	for _, mode := range []string{"native", "cas"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := parseTestFlags(t, "-counter-mode="+mode)
+			if cfg.counterMode != mode {
+				t.Fatalf("parsed counter mode = %q; want %q", cfg.counterMode, mode)
+			}
+			if err := validateConfig(cfg); err != nil {
+				t.Fatalf("validateConfig(%q): %v", mode, err)
+			}
+		})
+	}
+}
+
+func TestValidateCounterModeConfig(t *testing.T) {
+	valid := parseTestFlags(t)
+	for _, mode := range []string{"", "invalid", "CAS"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := valid
+			cfg.counterMode = mode
+			err := validateConfig(cfg)
+			want := "-counter-mode must be cas|native, got " + strconv.Quote(mode)
+			if err == nil || err.Error() != want {
+				t.Fatalf("error = %v, want %q", err, want)
+			}
+		})
+	}
 }
 
 func TestValidatePipelineConfig(t *testing.T) {

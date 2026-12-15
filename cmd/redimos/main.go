@@ -23,6 +23,7 @@ import (
 	"github.com/aura-studio/redimos/v2/internal/metrics"
 	"github.com/aura-studio/redimos/v2/internal/scan"
 	"github.com/aura-studio/redimos/v2/internal/server"
+	"github.com/aura-studio/redimos/v2/internal/storage"
 )
 
 // appConfig holds the parsed command-line configuration consumed by the
@@ -45,6 +46,7 @@ type appConfig struct {
 	// DynamoDB / storage.
 	table       string // DynamoDB table name
 	consistency string // read consistency: strong|eventual
+	counterMode string // integer counter implementation: cas|native
 	region      string // AWS region; also the signing region for -endpoint-url. Empty uses the default chain.
 	// DynamoDB connection (rocket-nano style; all optional). Three modes:
 	//   ① local dynamodb-local: set -endpoint-url (dummy credentials are auto-injected
@@ -60,8 +62,8 @@ type appConfig struct {
 	credSecretAccessKey string // -secret-access-key
 	credSessionToken    string // -session-token
 	retryMax            int    // AWS SDK max attempts (throttle retry/backoff, req 18.8)
-	deleteBatch    int    // lazy-delete BatchWriteItem size
-	deleteRate     float64
+	deleteBatch         int    // lazy-delete BatchWriteItem size
+	deleteRate          float64
 
 	cbThreshold int           // circuit-breaker throttle threshold (0 disables load shedding)
 	cbCooldown  time.Duration // circuit-breaker open duration
@@ -98,6 +100,7 @@ func parseFlags() appConfig {
 
 	flag.StringVar(&c.table, "table", "redis-data", "DynamoDB single-table name")
 	flag.StringVar(&c.consistency, "consistency", "strong", "default read consistency: strong|eventual")
+	flag.StringVar(&c.counterMode, "counter-mode", "cas", "integer counter implementation: cas|native")
 	flag.StringVar(&c.region, "region", "", "AWS region override (empty uses the default credential/region chain)")
 	flag.StringVar(&c.endpointURL, "endpoint-url", "", "DynamoDB endpoint URL override (e.g. http://localhost:8000 for dynamodb-local); installs an endpoint resolver signed with -region")
 	flag.StringVar(&c.endpointPartitionID, "endpoint-partition-id", "", "DynamoDB endpoint partition id for the endpoint resolver")
@@ -152,6 +155,9 @@ func validateConfig(cfg appConfig) error {
 	}
 	if cfg.consistency != "strong" && cfg.consistency != "eventual" {
 		return fmt.Errorf("-consistency must be strong|eventual, got %q", cfg.consistency)
+	}
+	if cfg.counterMode != string(storage.CounterModeCAS) && cfg.counterMode != string(storage.CounterModeNative) {
+		return fmt.Errorf("-counter-mode must be cas|native, got %q", cfg.counterMode)
 	}
 	if cfg.deleteBatch < 1 || cfg.deleteBatch > 25 {
 		return fmt.Errorf("-delete-batch-size must be in [1,25], got %d", cfg.deleteBatch)

@@ -16,6 +16,7 @@ redimos [flags]
 - [3. 多 DB](#3-多-db)
 - [4. 大小 / 超时防护](#4-大小--超时防护)
 - [4a. pipeline 并发](#4a-pipeline-并发)
+- [4b. 计数器模式](#4b-计数器模式)
 - [5. 限流 / 熔断 / 后台回收](#5-限流--熔断--后台回收)
 - [6. SCAN 游标](#6-scan-游标)
 - [7. 可观测](#7-可观测) ← 含 **metrics 端口自动避让**
@@ -152,6 +153,19 @@ redimos [flags]
 - **示例**:`-pipeline-shards 32`
 
 两个参数任一为 0 时都关闭窗口模式。
+
+---
+
+## 4b. 计数器模式
+
+### `-counter-mode`
+- **默认/空值**:`cas`
+- **取值**:`cas` | `native`;空值等同 `cas`,其他值在创建服务资源前拒绝。
+- **作用**:选择 String/Hash 整数计数器实现。`cas` 保留现有 Binary CAS 行为;`native` 只加速 `INCR`/`DECR`/`INCRBY`/`DECRBY`/`HINCRBY`。
+- **示例**:`-counter-mode=native`
+- **原生路径**:值不存在,或现有值为 Number 且更新结果在 int64 范围内时,使用 DynamoDB `ADD`;条件是表示类型与结果范围,不是旧值相等 CAS。Hash 通过 `UPDATED_OLD` 判定 `isNew`,所以只有新建字段才增加 HLEN/meta.cnt。
+- **回退与表示**:Binary 整数走严格解析的 CAS 回退,native 下成功后写 Number。两种模式都读 Binary(B)/Number(N);普通 `SET`/`HSET`/`GETSET`/`APPEND`/`SETRANGE` 仍写 B。`INCRBYFLOAT`/`HINCRBYFLOAT` 始终是 Binary CAS,其他 RMW 也仍可能 CAS,并非消除所有条件写。
+- **上线/回滚**:先部署支持 N 的 `cas` 版本,再开启 native;一旦产生 N,只能回滚到 N-aware CAS 版本,不能回到只懂 B 的旧版。native 快路径只保证 redimos 整数计数器契约产生的 N,不承诺任意外部 Number 数据。
 
 ---
 

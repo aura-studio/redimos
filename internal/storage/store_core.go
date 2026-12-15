@@ -31,7 +31,18 @@ func New(ddb *dynamodb.Client, opts Options) Store {
 	// error is classified: a DynamoDB throttle surfaces as ErrThrottled and fires
 	// the OnThrottle alerting hook (requirement 18.8). Retry/backoff for throttling
 	// is handled by the AWS SDK client's retryer (see throttle.go / ErrThrottled).
-	base := &redimoStore{client: c, deleteBatchSize: clampBatchSize(opts.DeleteBatchSize)}
+	base := &redimoStore{
+		client:          c,
+		deleteBatchSize: clampBatchSize(opts.DeleteBatchSize),
+		counterMode:     NormalizeCounterMode(opts.CounterMode),
+	}
+	if base.counterMode == CounterModeNative {
+		tableName := opts.TableName
+		if tableName == "" {
+			tableName = "redimo"
+		}
+		base.native = newNativeCounters(ddb, tableName)
+	}
 	return newThrottleStore(base, opts.OnThrottle, opts.Breaker)
 }
 
@@ -40,7 +51,7 @@ func New(ddb *dynamodb.Client, opts Options) Store {
 // Like New it applies the throttle decorator (with no alerting hook) so throttling
 // errors are still surfaced as ErrThrottled for the command layer to map.
 func NewFromClient(client redimo.Client) Store {
-	base := &redimoStore{client: client, deleteBatchSize: redimo.MaxBatchWriteItems}
+	base := &redimoStore{client: client, deleteBatchSize: redimo.MaxBatchWriteItems, counterMode: CounterModeCAS}
 	return newThrottleStore(base, nil, nil)
 }
 
