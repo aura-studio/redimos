@@ -73,12 +73,33 @@ func (d *differ) eqSorted(desc string, args ...[]byte) {
 	}
 }
 
-// eqFloatClose compares two bulk-string float replies numerically within a small relative
-// tolerance rather than byte-for-byte. It exists for the ACCUMULATING float ops
-// (INCRBYFLOAT / ZINCRBY): Redis accumulates in C long double (80-bit extended precision)
-// while Go has only float64, so the results legitimately differ near the 17th significant
-// digit. Direct score formatting (ZADD/ZSCORE of a set value) still uses eq (byte-for-byte)
-// and does match. A gross error (wrong magnitude, NaN, wrong sign) still fails here.
+// eqPairs compares flattened field/value or member/score arrays without losing pair association.
+func (d *differ) eqPairs(desc string, args ...[]byte) {
+	d.n++
+	rp := d.p.do(args...)
+	ro := d.o.do(args...)
+	if bytes.Equal(rp, ro) {
+		return
+	}
+	sp, okp := respArrayElements(rp)
+	so, oko := respArrayElements(ro)
+	if !okp || !oko || len(sp)%2 != 0 || len(so)%2 != 0 {
+		d.t.Errorf("%s (pairs): invalid flattened-pair reply\n  proxy =%q\n  oracle=%q", desc, rp, ro)
+		return
+	}
+	mp := make(map[string]string, len(sp)/2)
+	mo := make(map[string]string, len(so)/2)
+	for i := 0; i < len(sp); i += 2 {
+		mp[sp[i]] = sp[i+1]
+	}
+	for i := 0; i < len(so); i += 2 {
+		mo[so[i]] = so[i+1]
+	}
+	if len(mp)*2 != len(sp) || len(mo)*2 != len(so) || !reflect.DeepEqual(mp, mo) {
+		d.t.Errorf("%s (pairs)\n  cmd=%s\n  proxy =%v\n  oracle=%v", desc, joinArgs(args), mp, mo)
+	}
+}
+
 func (d *differ) eqFloatClose(desc string, args ...[]byte) {
 	d.n++
 	rp := d.p.do(args...)
@@ -193,7 +214,7 @@ func respArrayElements(reply []byte) (elems []string, ok bool) {
 		return nil, false
 	}
 	if n < 0 {
-		return nil, true // null array -> empty
+		return nil, false
 	}
 	buf := rest
 	out := make([]string, 0, n)
@@ -207,9 +228,7 @@ func respArrayElements(reply []byte) (elems []string, ok bool) {
 			return nil, false
 		}
 		if l < 0 {
-			out = append(out, "")
-			buf = after
-			continue
+			return nil, false
 		}
 		if len(after) < l+2 {
 			return nil, false

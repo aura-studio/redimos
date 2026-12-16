@@ -358,7 +358,7 @@ func TestDiffOverwrite_MsetnxOverMixedTypes(t *testing.T) {
 	d.eq("fresh2 still absent", bs("EXISTS"), fresh2)
 	// The pre-existing hash is untouched (still a hash).
 	d.eq("existing hash TYPE unchanged", bs("TYPE"), existingHash)
-	d.eqSorted("existing hash HGETALL unchanged", bs("HGETALL"), existingHash)
+	d.eqPairs("existing hash HGETALL unchanged", bs("HGETALL"), existingHash)
 
 	// All-absent -> MSETNX sets all as strings (:1).
 	a := d.k("msetnx-a")
@@ -473,7 +473,7 @@ func TestDiffEncoding_HashBoundary(t *testing.T) {
 		d.eq(fmt.Sprintf("HMSET %d", n), args...)
 		d.eq(fmt.Sprintf("HLEN %d", n), bs("HLEN"), k)
 		d.eqSorted(fmt.Sprintf("HKEYS %d", n), bs("HKEYS"), k)
-		d.eqSorted(fmt.Sprintf("HGETALL %d", n), bs("HGETALL"), k)
+		d.eqPairs(fmt.Sprintf("HGETALL %d", n), bs("HGETALL"), k)
 		d.eq(fmt.Sprintf("HGET f0 (%d)", n), bs("HGET"), k, bs("f0"))
 		d.eq(fmt.Sprintf("HGET last (%d)", n), bs("HGET"), k, bs(fmt.Sprintf("f%d", n-1)))
 		d.eq(fmt.Sprintf("HEXISTS mid (%d)", n), bs("HEXISTS"), k, bs(fmt.Sprintf("f%d", n/2)))
@@ -491,7 +491,7 @@ func TestDiffEncoding_HashBoundary(t *testing.T) {
 	d.eq("HGET big", bs("HGET"), kv, bs("big"))
 	d.eq("HSTRLEN big", bs("HSTRLEN"), kv, bs("big"))
 	d.eq("HLEN 2", bs("HLEN"), kv)
-	d.eqSorted("HGETALL big+small", bs("HGETALL"), kv)
+	d.eqPairs("HGETALL big+small", bs("HGETALL"), kv)
 }
 
 // TestDiffEncoding_ZSetBoundary covers GAP 2 (zset): 127 / 128 / 129 members with

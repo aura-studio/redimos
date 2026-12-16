@@ -285,6 +285,7 @@ func TestXCutGeoFamily(t *testing.T) {
 	// GEOPOS nil shapes are deterministic (decoded coordinate bytes are precision-
 	// sensitive, so only the nil/absent shapes are byte-asserted here; the value
 	// round-trip is covered by GEOHASH above).
+	d.eq("GEOPOS present members", bs("GEOPOS"), g, bs("Palermo"), bs("Catania"))
 	d.eq("GEOPOS missing member nil", bs("GEOPOS"), g, bs("Nowhere"))
 	d.eq("GEOPOS absent key", bs("GEOPOS"), d.k("geomiss2"), bs("Palermo"))
 	d.eq("GEOPOS mixed present+missing shape", bs("GEOPOS"), g, bs("Ghost"), bs("Ghost2"))
@@ -305,6 +306,12 @@ func TestXCutGeoFamily(t *testing.T) {
 	// GEORADIUSBYMEMBER anchored on an existing member.
 	d.eq("GEORADIUSBYMEMBER 200km ASC", bs("GEORADIUSBYMEMBER"), g, bs("Palermo"), bs("200"), bs("km"), bs("ASC"))
 	d.eq("GEORADIUSBYMEMBER missing member", bs("GEORADIUSBYMEMBER"), g, bs("Nowhere"), bs("200"), bs("km"))
+	d.eq("GEORADIUS_RO 200km ASC", bs("GEORADIUS_RO"), g, bs("15"), bs("37"), bs("200"), bs("km"), bs("ASC"))
+	d.eq("GEORADIUS_RO options", bs("GEORADIUS_RO"), g, bs("15"), bs("37"), bs("200"), bs("km"), bs("WITHCOORD"), bs("WITHDIST"), bs("WITHHASH"), bs("COUNT"), bs("2"), bs("ASC"))
+	d.eq("GEORADIUSBYMEMBER_RO 200km ASC", bs("GEORADIUSBYMEMBER_RO"), g, bs("Palermo"), bs("200"), bs("km"), bs("ASC"))
+	d.eq("GEORADIUSBYMEMBER_RO options", bs("GEORADIUSBYMEMBER_RO"), g, bs("Palermo"), bs("200"), bs("km"), bs("WITHCOORD"), bs("WITHDIST"), bs("WITHHASH"), bs("COUNT"), bs("2"), bs("DESC"))
+	d.eq("GEORADIUSBYMEMBER_RO missing member", bs("GEORADIUSBYMEMBER_RO"), g, bs("Nowhere"), bs("200"), bs("km"))
+	d.eq("GEORADIUSBYMEMBER_RO STORE forbidden", bs("GEORADIUSBYMEMBER_RO"), g, bs("Palermo"), bs("200"), bs("km"), bs("STORE"), d.k("rostore"))
 
 	// WRONGTYPE: a GEO key is a zset, so a String key is WRONGTYPE for the family.
 	wt := d.k("geowt")

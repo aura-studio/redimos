@@ -130,7 +130,7 @@ func TestDiffBinary_HashFieldsValues(t *testing.T) {
 	d.eq("HLEN binary hash", bs("HLEN"), k)
 	d.eqSorted("HKEYS binary", bs("HKEYS"), k)
 	d.eqSorted("HVALS binary", bs("HVALS"), k)
-	d.eqSorted("HGETALL binary (flattened pairs)", bs("HGETALL"), k)
+	d.eqPairs("HGETALL binary (flattened pairs)", bs("HGETALL"), k)
 
 	// HGET of each exact binary field returns the exact binary value (byte-exact).
 	for i, p := range ps {

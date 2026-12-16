@@ -38,7 +38,7 @@ func TestCoverageSweepStringsHashes(t *testing.T) {
 	d.eq("HEXISTS yes", bs("HEXISTS"), hk, bs("f1"))
 	d.eq("HEXISTS no", bs("HEXISTS"), hk, bs("nope"))
 	d.eq("HLEN", bs("HLEN"), hk)
-	d.eqSorted("HMGET partial", bs("HMGET"), hk, bs("f1"), bs("miss"), bs("f2"))
+	d.eq("HMGET partial", bs("HMGET"), hk, bs("f1"), bs("miss"), bs("f2"))
 
 	t.Logf("swept %d string/hash commands vs Redis 3.2", d.n)
 }
@@ -89,6 +89,12 @@ func TestCoverageSweepListsSetsZSets(t *testing.T) {
 
 	// Keyspace
 	d.eq("EXISTS multi", bs("EXISTS"), zk, zk, d.k("miss"))
+	d.eq("TOUCH missing", bs("TOUCH"), d.k("miss"))
+	d.eq("TOUCH present and duplicate", bs("TOUCH"), zk, zk, d.k("miss"))
+	d.eq("TOUCH wrong arity", bs("TOUCH"))
+	d.eq("EXPIRE before TOUCH", bs("EXPIRE"), zk, bs("1000"))
+	d.eq("TOUCH preserves key existence", bs("TOUCH"), zk)
+	d.eqIntClose("TOUCH preserves TTL", 1, bs("TTL"), zk)
 	d.eq("DEL multi", bs("DEL"), s1, s2, d.k("miss"))
 
 	t.Logf("swept %d list/set/zset/key commands vs Redis 3.2", d.n)

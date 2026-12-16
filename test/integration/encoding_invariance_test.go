@@ -26,7 +26,7 @@ func TestDiffEncoding_Hash(t *testing.T) {
 	d.eq("HLEN", bs("HLEN"), k)
 	d.eqSorted("HKEYS", bs("HKEYS"), k)
 	d.eqSorted("HVALS", bs("HVALS"), k)
-	d.eqSorted("HGETALL", bs("HGETALL"), k)
+	d.eqPairs("HGETALL", bs("HGETALL"), k)
 	d.eq("HGET f0", bs("HGET"), k, bs("f0"))
 	d.eq("HGET f149", bs("HGET"), k, bs("f149"))
 	d.eq("HGET missing", bs("HGET"), k, bs("nope"))

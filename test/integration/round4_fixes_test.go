@@ -161,6 +161,7 @@ func TestFixConfigAndPFDebug(t *testing.T) {
 	k := d.k("hll")
 	d.eq("PFADD", bs("PFADD"), k, bs("a"))
 	d.eq("PFDEBUG FOO -> unknown subcommand", bs("PFDEBUG"), bs("FOO"), k)
+	d.eq("PFDEBUG GETREG success", bs("PFDEBUG"), bs("GETREG"), k)
 	d.eq("PFDEBUG GETREG extra -> arity error", bs("PFDEBUG"), bs("GETREG"), k, bs("extra"))
 	t.Logf("compared %d config/pfdebug replies vs Redis 3.2", d.n)
 }

@@ -74,7 +74,7 @@ func TestFixGeoStore(t *testing.T) {
 
 	dst := d.k("dst")
 	d.eq("GEORADIUS STORE -> :2", bs("GEORADIUS"), src, bs("15"), bs("37"), bs("200"), bs("km"), bs("STORE"), dst)
-	d.eqSorted("STORE dest has geohash scores", bs("ZRANGE"), dst, bs("0"), bs("-1"), bs("WITHSCORES"))
+	d.eqPairs("STORE dest has geohash scores", bs("ZRANGE"), dst, bs("0"), bs("-1"), bs("WITHSCORES"))
 	d.eq("GEORADIUS STORE COUNT 1 -> :1", bs("GEORADIUS"), src, bs("15"), bs("37"), bs("500"), bs("km"), bs("COUNT"), bs("1"), bs("STORE"), d.k("dst2"))
 	d.eq("GEORADIUSBYMEMBER STORE", bs("GEORADIUSBYMEMBER"), src, bs("P"), bs("500"), bs("km"), bs("STORE"), d.k("dst3"))
 

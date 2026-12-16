@@ -124,7 +124,7 @@ func TestDiffProtocol_CaseInsensitive(t *testing.T) {
 	d.eq("SET PX MixedCase", bs("SET"), bs(k), bs("v"), bs("Px"), bs("100000"))
 	d.eq("SET nx lowercase on existing", bs("SET"), bs(k), bs("v2"), bs("nx"))
 	d.eq("ZADD nx ch lowercase", bs("ZADD"), bs(z), bs("nx"), bs("ch"), bs("1"), bs("m"))
-	d.eqSorted("ZRANGE withscores lowercase", bs("ZRANGE"), bs(z), bs("0"), bs("-1"), bs("withscores"))
+	d.eqPairs("ZRANGE withscores lowercase", bs("ZRANGE"), bs(z), bs("0"), bs("-1"), bs("withscores"))
 	d.eqSorted("ZRANGEBYSCORE withscores mixed", bs("ZRANGEBYSCORE"), bs(z), bs("-inf"), bs("+inf"), bs("WithScores"))
 
 	t.Logf("compared %d case-insensitivity replies vs Redis 3.2", d.n)

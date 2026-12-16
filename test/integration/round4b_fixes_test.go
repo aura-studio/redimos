@@ -107,7 +107,7 @@ func TestFixMetaFieldMember(t *testing.T) {
 	h := d.k("h")
 	d.eq("HSET #meta", bs("HSET"), h, bs("#meta"), bs("v1"))
 	d.eq("HSET a", bs("HSET"), h, bs("a"), bs("v2"))
-	d.eqSorted("HGETALL keeps #meta", bs("HGETALL"), h) // field/value order is unspecified
+	d.eqPairs("HGETALL keeps #meta", bs("HGETALL"), h) // field/value order is unspecified
 	d.eqSorted("HKEYS keeps #meta", bs("HKEYS"), h)
 	d.eq("HLEN counts #meta", bs("HLEN"), h)
 	d.eq("HGET #meta", bs("HGET"), h, bs("#meta"))

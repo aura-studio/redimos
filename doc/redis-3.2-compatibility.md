@@ -276,7 +276,7 @@ HyperLogLog 是存在 Redis String 里的 "HYLL" blob;和 BIT 一样 **纯命令
 - **已实现**:PFADD / PFCOUNT / PFMERGE(`internal/command/hll.go`)。非 HLL 串回 `WRONGTYPE Key is not a valid HyperLogLog string value.`;TYPE 为 string。
 - **实现要点**:Redis 3.2 `hll.c` 忠实移植——MurmurHash64A(seed `0xadc83b19`)、p=14 → 16384 个 6-bit 寄存器(稠密编码)、Ertl 2017 估计器(hllSigma/hllTau)。PFADD/PFMERGE 复用 String CAS 读改写。
 - **实测对拍(真 Redis 3.2.12)**:PFADD(0/1)、PFMERGE、多键 PFCOUNT、TYPE、非 HLL WRONGTYPE **逐字节一致**;PFCOUNT 估计值在 **≤3000 基数完全一致**,更高基数在 HyperLogLog 固有误差(~0.81%)内(如 3 万时差 ~0.35%)——源于 Go float64 与 C long double 的估计器精度差,寄存器运算本身精确。
-- **差异**:redimos 只写**稠密**编码,故存储 blob 与 Redis(从稀疏起)不逐字节相同(GET 一个 PF 键会不同);但 PFCOUNT/PFADD/PFMERGE 的语义与取值如上。PFDEBUG/PFSELFTEST(调试)未做。
+- **差异**:redimos 只写**稠密**编码,故存储 blob 与 Redis(从稀疏起)不逐字节相同(GET 一个 PF 键会不同);但 PFCOUNT/PFADD/PFMERGE 的语义与取值如上。`PFDEBUG GETREG` 的 16384 个寄存器值与 Redis 3.2 对拍;`PFDEBUG ENCODING/TODENSE/DECODE` 因只使用稠密编码而保留设计差异。`PFSELFTEST` 覆盖 `+OK` 健康检查。
 
 ## 10. 测试环境（Docker）
 
@@ -289,9 +289,15 @@ HyperLogLog 是存在 Redis String 里的 "HYLL" blob;和 BIT 一样 **纯命令
 - 环境:`REDIMOS_PROXY_ADDR`(必填,如 `rdms-proxy:6380`)、`REDIMOS_REDIS_ORACLE`(差分测试用,如 `redimos-redis32:6379`)。
 - **`charset_test.go`（全字符集）**:string 值/key 名、hash 字段+值、set/zset 成员、list 元素,全部对 **256 个单字节 + 0..255 全序列 + 内嵌 CRLF/NUL/RESP 注入样本** 做逐字节往返;实测全绿。
 - **`atomicity_test.go`（命令原子性）**:SETNX 20 轮×40 并发**恰好一个 `:1`**;INCR 16 路并发下**计数器 == 已确认 INCR 数**(CAS 从不丢/重已确认的更新;高争用下少量 INCR 会耗尽有界重试返回可重试错误,与 Redis 单线程不同,已在日志中标注)。
-- **`differential_test.go`（差分一致性）**:**83 条** redimo 后端命令(string/key/hash/list/set/zset/BIT/HLL,只取顺序确定的)对真 Redis 3.2 **逐字节一致**。v1.22.0 起新增覆盖 LREM 高位下标数值序(重复项落在 `"10"<"2"` 字符串序边界)、ZRANGEBYLEX/ZREVRANGEBYLEX `- +`、ZLEXCOUNT `- +`/有界——复验代理的词法/秩范围路径经 redimo v2.3.0 `#meta` 前缀变更后仍与 Redis 逐字节一致且不泄漏/多算 `#meta`。
+- **`differential_test.go`（差分一致性）**:83 次 redimo 后端命令回复(string/key/hash/list/set/zset/BIT/HLL,只取顺序确定的)对真 Redis 3.2 **逐字节一致**。v1.22.0 起新增覆盖 LREM 高位下标数值序(重复项落在 `"10"<"2"` 字符串序边界)、ZRANGEBYLEX/ZREVRANGEBYLEX `- +`、ZLEXCOUNT `- +`/有界——复验代理的词法/秩范围路径经 redimo v2.3.0 `#meta` 前缀变更后仍与 Redis 逐字节一致且不泄漏/多算 `#meta`。
 
 实测(vs redis:3.2.12)四项全绿。
+
+2026-12-16 按 `router_storage.go` 注册表重新做命令级覆盖审计：114 条存储命令均有至少一条真 Redis 3.2 oracle 用例，补齐了 `TOUCH`、`GEORADIUS_RO`、`GEORADIUSBYMEMBER_RO` 成功路径和 `PFDEBUG GETREG`；42 条显式拒绝命令全部检查专属错误及拒绝后的连接可用性。`HMGET` 必须保持参数顺序和 nil 对应关系，不再使用无序比较；`HGETALL`/`WITHSCORES` 使用保持 field-value/member-score 配对的比较，null 与空数组/空串不再混同。
+
+同一套 `test/integration/` 分别以 `-counter-mode cas` 和 `native` 启动两个独立表的代理执行，并要求 oracle `INFO server` 报告 `redis_version:3.2.x`。跨 DB String/Hash 整数计数器、Hash 计数器 TTL 保留也纳入公共差分套件，因此两种模式都会执行。2026-12-16 实测两种模式各 253 个顶层测试通过，无 skip/fail。
+
+服务器探测类命令按实际兼容目标区分：`PING/ECHO/SELECT/HELLO/AUTH/QUIT` 和可确定的持久化/复制回复做双端比较；`COMMAND`、`COMMAND COUNT`、`CLIENT LIST`、`DBSIZE`、`BGREWRITEAOF` 是文档化的客户端兜底 stub，测试分别锁定代理返回值和 Redis 3.2 的真实返回形状，不把它们误报为逐字节一致；`TIME/LASTSAVE/INFO` 使用值域、时间容差或必需字段断言。
 
 ### 10.2 对齐检测的十个维度(v1.26.0）
 

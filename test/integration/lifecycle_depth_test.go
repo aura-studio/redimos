@@ -259,7 +259,7 @@ func TestDiffDepthLifecycle_LastElementDeleteVisible(t *testing.T) {
 	d.eq("EXISTS -> 0", bs("EXISTS"), h)
 	d.eq("HLEN -> 0", bs("HLEN"), h)
 	d.eq("HGET -> nil", bs("HGET"), h, bs("f"))
-	d.eqSorted("HGETALL -> empty", bs("HGETALL"), h)
+	d.eqPairs("HGETALL -> empty", bs("HGETALL"), h)
 	d.eq("HDEL again -> 0", bs("HDEL"), h, bs("f"))
 
 	// ZSet: ZREM last -> gone; ZSCORE/ZCARD/ZRANGE see absent.
