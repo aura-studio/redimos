@@ -132,7 +132,14 @@ func (s *redimoStore) IncrBy(ctx context.Context, pk string, delta int64) (newVa
 		}
 		next := cur + delta
 
-		ok, serr := cl.SETCAS(pk, s.integerValue(next), originalScalar(rv, oldVal, oldExists), oldExists)
+		original := originalScalar(rv, oldVal, oldExists)
+		var ok bool
+		var serr error
+		if s.counterMode == CounterModeNative && s.native != nil {
+			ok, serr = s.native.setStringInteger(ctx, pk, next, original.ToAV(), oldExists)
+		} else {
+			ok, serr = cl.SETCAS(pk, s.integerValue(next), original, oldExists)
+		}
 		if serr != nil {
 			return false, serr
 		}
@@ -147,6 +154,13 @@ func (s *redimoStore) IncrBy(ctx context.Context, pk string, delta int64) (newVa
 }
 
 func (s *redimoStore) IncrByFloat(ctx context.Context, pk string, delta float64) (newVal []byte, err error) {
+	if s.counterMode == CounterModeNative && s.native != nil {
+		newVal, applied, err := s.native.addStringFloat(ctx, pk, delta)
+		if err != nil || applied {
+			return newVal, err
+		}
+	}
+
 	// Read-modify-write reconciliation as for IncrBy, driven by the same casRetry
 	// compare-and-set loop so concurrent INCRBYFLOAT on one key cannot lose an update
 	// (requirements 16.3, 16.4).
@@ -174,7 +188,17 @@ func (s *redimoStore) IncrByFloat(ctx context.Context, pk string, delta float64)
 		}
 
 		out := formatRedisFloat(next)
-		ok, serr := cl.SETCAS(pk, redimo.BytesValue{B: out}, originalScalar(rv, oldVal, oldExists), oldExists)
+		original := originalScalar(rv, oldVal, oldExists)
+		var ok bool
+		var serr error
+		if s.counterMode == CounterModeNative && s.native != nil {
+			ok, serr = s.native.setStringNumber(ctx, pk, out, original.ToAV(), oldExists)
+			if isValidationException(serr) {
+				ok, serr = cl.SETCAS(pk, redimo.BytesValue{B: out}, original, oldExists)
+			}
+		} else {
+			ok, serr = cl.SETCAS(pk, redimo.BytesValue{B: out}, original, oldExists)
+		}
 		if serr != nil {
 			return false, serr
 		}

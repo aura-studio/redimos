@@ -195,7 +195,14 @@ func (s *redimoStore) HIncrBy(ctx context.Context, pk, field string, delta int64
 		}
 		next := cur + delta
 
-		ok, serr := cl.HSETCAS(pk, field, s.integerValue(next), originalScalar(rv, oldVal, existed), existed)
+		original := originalScalar(rv, oldVal, existed)
+		var ok bool
+		var serr error
+		if s.counterMode == CounterModeNative && s.native != nil {
+			ok, serr = s.native.setHashInteger(ctx, pk, field, next, original.ToAV(), existed)
+		} else {
+			ok, serr = cl.HSETCAS(pk, field, s.integerValue(next), original, existed)
+		}
 		if serr != nil {
 			return false, serr
 		}
@@ -211,6 +218,13 @@ func (s *redimoStore) HIncrBy(ctx context.Context, pk, field string, delta int64
 }
 
 func (s *redimoStore) HIncrByFloat(ctx context.Context, pk, field string, delta float64) (newVal []byte, isNew bool, err error) {
+	if s.counterMode == CounterModeNative && s.native != nil {
+		newVal, isNew, applied, err := s.native.addHashFloat(ctx, pk, field, delta)
+		if err != nil || applied {
+			return newVal, isNew, err
+		}
+	}
+
 	// Read-modify-write reconciliation as for HIncrBy: the HGET → HSETCAS
 	// compare-and-set loop makes concurrent HINCRBYFLOAT on one field lose no update
 	// (requirements 16.3, 16.4).
@@ -242,7 +256,17 @@ func (s *redimoStore) HIncrByFloat(ctx context.Context, pk, field string, delta 
 		next := cur + delta
 
 		out := formatRedisFloat(next)
-		ok, serr := cl.HSETCAS(pk, field, redimo.BytesValue{B: out}, originalScalar(rv, oldVal, existed), existed)
+		original := originalScalar(rv, oldVal, existed)
+		var ok bool
+		var serr error
+		if s.counterMode == CounterModeNative && s.native != nil && !math.IsNaN(next) && !math.IsInf(next, 0) {
+			ok, serr = s.native.setHashNumber(ctx, pk, field, out, original.ToAV(), existed)
+			if isValidationException(serr) {
+				ok, serr = cl.HSETCAS(pk, field, redimo.BytesValue{B: out}, original, existed)
+			}
+		} else {
+			ok, serr = cl.HSETCAS(pk, field, redimo.BytesValue{B: out}, original, existed)
+		}
 		if serr != nil {
 			return false, serr
 		}

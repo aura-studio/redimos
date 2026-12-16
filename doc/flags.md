@@ -161,11 +161,14 @@ redimos [flags]
 ### `-counter-mode`
 - **默认/空值**:`cas`
 - **取值**:`cas` | `native`;空值等同 `cas`,其他值在创建服务资源前拒绝。
-- **作用**:选择 String/Hash 整数计数器实现。`cas` 保留现有 Binary CAS 行为;`native` 只加速 `INCR`/`DECR`/`INCRBY`/`DECRBY`/`HINCRBY`。
+- **作用**:选择 String/Hash 计数器实现。`cas` 保留现有 Binary CAS 行为;`native` 对可安全表达的整数及浮点路径使用 DynamoDB `ADD`,不支持的路径仍回退 CAS。
 - **示例**:`-counter-mode=native`
-- **原生路径**:值不存在,或现有值为 Number 且更新结果在 int64 范围内时,使用 DynamoDB `ADD`;条件是表示类型与结果范围,不是旧值相等 CAS。Hash 通过 `UPDATED_OLD` 判定 `isNew`,所以只有新建字段才增加 HLEN/meta.cnt。
-- **回退与表示**:Binary 整数走严格解析的 CAS 回退,native 下成功后写 Number。两种模式都读 Binary(B)/Number(N);普通 `SET`/`HSET`/`GETSET`/`APPEND`/`SETRANGE` 仍写 B。`INCRBYFLOAT`/`HINCRBYFLOAT` 始终是 Binary CAS,其他 RMW 也仍可能 CAS,并非消除所有条件写。
-- **上线/回滚**:先部署支持 N 的 `cas` 版本,再开启 native;一旦产生 N,只能回滚到 N-aware CAS 版本,不能回到只懂 B 的旧版。native 快路径只保证 redimos 整数计数器契约产生的 N,不承诺任意外部 Number 数据。
+- **整数原生路径**:值不存在,或现有值为未带浮点标记的 Number 且更新结果在 int64 范围内时,使用条件 `ADD`;条件约束表示类型与结果范围,不是旧值相等 CAS。Hash 通过 `UPDATED_OLD` 判定 `isNew`,只有新建字段才增加 HLEN/meta.cnt。
+- **浮点原生路径**:`INCRBYFLOAT`/`HINCRBYFLOAT` 对非零有限增量和 Number 值使用 `SET #nf = :marker ADD #val :delta`,其中 `nf` 是每次浮点 Number 写重新生成的 16 字节随机代次;按 Redis 规则格式化回复及 GET/HGET 文本,`4.00` 规范化为 `4`,`1e-20` 规范化为 `0`。`nf` 阻止整数 ADD 在严格整数校验前改动浮点值,此类后续整数命令走 CAS。首次 Binary 浮点 CAS 成功时转成 Number + 新 `nf`;零/非有限增量、Binary 类型、DynamoDB 范围或精度错误保留 CAS 回退。
+- **回退与表示**:Binary 整数走严格解析的 CAS 回退,native 下成功后写 Number,并在同一条条件写中 `REMOVE nf`,使旧浮点规范化失效且后续整数可重新进入原生 ADD。两种模式都读 B/N;普通 `SET`/`HSET`/`GETSET`/`APPEND`/`SETRANGE` 仍写 B。浮点格式化若改变数值,会在 ADD 后做一次同时匹配精确和与本次 `nf` 代次的 best-effort 规范化写;后续写即使把数值改回相同精确和,也无法通过旧代次条件,写失败时原始十进制值可能保留,读取仍按同一规则格式化。
+- **剩余差异**:CAS 使用 float64 逐步累加,native 快路径由 DynamoDB 十进制 ADD 累加,两者多次累加的末位可能不同(例如 128 次 `0.1`:CAS 为 `12.79999999999997`,native 为 `12.8`);Redis long double、Go float64 与 DynamoDB 38 位十进制不可能在所有精度/范围边角完全等价。
+- **上线/回滚**:先部署支持 N 的 `cas` 版本,再开启 native;一旦产生 N,只能回滚到 N-aware CAS 版本,不能回到只懂 B 的旧版。native 快路径不承诺任意外部 Number 数据与 Redis 完全等价。
+- **调研依据**:Redis 3.2.12 源码规则、DynamoDB 限制、方案比较和实证见 [native 浮点计数器深度调研](DEEP_RESEARCH_native_float_counters.md)。
 
 ---
 

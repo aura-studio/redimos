@@ -1,6 +1,8 @@
 package integration
 
 import (
+	"os"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -44,21 +46,28 @@ func TestDiffTTLSemantics(t *testing.T) {
 	d.eq("TTL after overwrite -> -1", bs("TTL"), tk)
 }
 
-// TestDiffExpiryActuallyExpires verifies a key disappears from both endpoints once its TTL
-// elapses (passive/lazy expiry parity). It uses SECOND granularity: redimos TTL is
-// second-precision (Pika v3.2.2-aligned), so a sub-second PEXPIRE rounds down and diverges
-// from Redis' millisecond precision — a documented limitation, not exercised here. It
-// sleeps ~1.5s, so it is a slower test.
+// TestDiffExpiryActuallyExpires verifies passive/lazy expiry parity using second
+// granularity. REDIMOS_INTEGRATION_TTL_TOLERANCE extends both the TTL and sleep so
+// sequential cloud requests cannot consume the default one-second pre-expiry window.
 func TestDiffExpiryActuallyExpires(t *testing.T) {
 	d := newDiffer(t)
 
 	k := d.k("short")
+	ttlSeconds := int64(1)
+	delay := 1500 * time.Millisecond
+	if value := os.Getenv("REDIMOS_INTEGRATION_TTL_TOLERANCE"); value != "" {
+		extra, err := time.ParseDuration(value)
+		if err != nil || extra < 0 {
+			t.Fatalf("invalid REDIMOS_INTEGRATION_TTL_TOLERANCE %q", value)
+		}
+		ttlSeconds += int64((extra + time.Second - 1) / time.Second)
+		delay += extra
+	}
 	d.eq("SET", bs("SET"), k, bs("v"))
-	d.eq("EXPIRE 1s -> 1", bs("EXPIRE"), k, bs("1"))
-	// Still present immediately (the 1s window has not elapsed).
+	d.eq("EXPIRE -> 1", bs("EXPIRE"), k, bs(strconv.FormatInt(ttlSeconds, 10)))
 	d.eq("EXISTS before expiry -> 1", bs("EXISTS"), k)
 
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(delay)
 
 	// Gone from both after the TTL elapses.
 	d.eq("GET after expiry -> nil", bs("GET"), k)

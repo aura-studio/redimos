@@ -46,7 +46,7 @@ type appConfig struct {
 	// DynamoDB / storage.
 	table       string // DynamoDB table name
 	consistency string // read consistency: strong|eventual
-	counterMode string // integer counter implementation: cas|native
+	counterMode string // String/Hash counter implementation: cas|native
 	region      string // AWS region; also the signing region for -endpoint-url. Empty uses the default chain.
 	// DynamoDB connection (rocket-nano style; all optional). Three modes:
 	//   ① local dynamodb-local: set -endpoint-url (dummy credentials are auto-injected
@@ -100,7 +100,7 @@ func parseFlags() appConfig {
 
 	flag.StringVar(&c.table, "table", "redis-data", "DynamoDB single-table name")
 	flag.StringVar(&c.consistency, "consistency", "strong", "default read consistency: strong|eventual")
-	flag.StringVar(&c.counterMode, "counter-mode", "cas", "integer counter implementation: cas|native")
+	flag.StringVar(&c.counterMode, "counter-mode", "cas", "String/Hash counter implementation: cas|native")
 	flag.StringVar(&c.region, "region", "", "AWS region override (empty uses the default credential/region chain)")
 	flag.StringVar(&c.endpointURL, "endpoint-url", "", "DynamoDB endpoint URL override (e.g. http://localhost:8000 for dynamodb-local); installs an endpoint resolver signed with -region")
 	flag.StringVar(&c.endpointPartitionID, "endpoint-partition-id", "", "DynamoDB endpoint partition id for the endpoint resolver")

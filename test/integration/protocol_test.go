@@ -120,7 +120,7 @@ func TestDiffProtocol_CaseInsensitive(t *testing.T) {
 	}
 	// Option-keyword casings.
 	d.eq("SET ex lowercase", bs("SET"), bs(k), bs("v"), bs("ex"), bs("100"))
-	d.eq("TTL after lowercase ex", bs("TTL"), bs(k)) // (may drift by 1s; both fresh so usually equal)
+	d.eqIntClose("TTL after lowercase ex", 1, bs("TTL"), bs(k))
 	d.eq("SET PX MixedCase", bs("SET"), bs(k), bs("v"), bs("Px"), bs("100000"))
 	d.eq("SET nx lowercase on existing", bs("SET"), bs(k), bs("v2"), bs("nx"))
 	d.eq("ZADD nx ch lowercase", bs("ZADD"), bs(z), bs("nx"), bs("ch"), bs("1"), bs("m"))

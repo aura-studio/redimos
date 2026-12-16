@@ -111,7 +111,7 @@ Redis 的 key 与 value 是任意字节串（0x00–0xff）。redimos 各"位置
 
 | 位置 | 存储 | 字节对齐 |
 |---|---|---|
-| string 值 / hash 字段值 | DynamoDB Binary / Number（`val`；普通写仍为 Binary，native 整数计数器可写 Number） | ✅ 256/256（Binary 原字节，Number 返回十进制文本） |
+| string 值 / hash 字段值 | DynamoDB Binary / Number（`val`；普通写仍为 Binary，native 数值计数器可写 Number） | ✅ 256/256（Binary 原字节，Number 返回规范化十进制文本） |
 | **key（pk）** | DynamoDB Binary | ✅ 256/256（v2.0.1 前仅 128/256 且碰撞） |
 | **hash 字段名 / set·zset 成员（sk）** | DynamoDB Binary + 保留前缀编码 | ✅ 256/256 |
 | **list 元素值** | DynamoDB Binary | ✅ 256/256 |
@@ -120,7 +120,7 @@ Redis 的 key 与 value 是任意字节串（0x00–0xff）。redimos 各"位置
 
 - Binary 排序键按**无符号字节序**排序，等于 Redis 的字典序（顺带保证 zset 等分值 tie-break、ZRANGEBYLEX 顺序正确）。
 - 空排序键（仅 String 值项用 `sk=""`）编码为保留标记 `0x00`，成员编码为 `0x01‖原始字节`；真实成员永不与该标记冲突，`""` 与 `/` 不再碰撞。
-- 两种计数器模式都读取 String/Hash 的 B/N：B 返回原字节，N 返回十进制文本。CAS 重试保留读到的原始 AttributeValue 作条件，不会把 N 错重建为 B；普通 `SET`/`HSET`/`GETSET`/`APPEND`/`SETRANGE` 仍写 B，native 的整数快路径及其 CAS 回退写 N，浮点自增仍写 B。
+- 两种计数器模式都读取 String/Hash 的 B/N：B 返回原字节；合法 int64 N 保留精确十进制文本，其他 N 按 Redis 浮点规则规范化（`4.00→4`、`1e-20→0`）。CAS 重试保留读到的原始 AttributeValue 作条件，不会把 N 错重建为 B；普通 `SET`/`HSET`/`GETSET`/`APPEND`/`SETRANGE` 仍写 B，native 的整数及有限浮点快路径和对应 CAS 回退写 N，浮点项以内部 `nf` 标记与整数 ADD 隔离。
 
 ---
 
@@ -139,6 +139,7 @@ Redis 的 key 与 value 是任意字节串（0x00–0xff）。redimos 各"位置
 | ❌ **集合/哈希/zset 成员名上限 ~1023B**（写路径） | `SADD`/`HSET`/`ZADD` 存 name 超 1023B 的成员/字段回 `value exceeds backend limit`（v1.47.0 起写守卫按 `MaxMemberNameSize=1023` 判，恰 1024B 也回该确定性错误、不再穿透成 backend-error；v1.48.0 补 ZADD NX/XX/CH flag 路径同样确定性拒）；Redis 可存到 512MB | 成员/字段名是 DynamoDB **sort key** 的一部分（`0x01`前缀 + name），DynamoDB **sort key 硬上限 1024B**，故可存 name ≤1023B | 突破须改成员编码（把长 name 移出 sk、另存 value 并加二级索引查找），破坏 ZRANGEBYLEX/SSCAN 的 sk 有序扫描——大改。平台硬限，不修；**no-op 读**已全族对齐 Redis「不存在」：SISMEMBER/SREM/SMOVE（v1.45.0）+ HGET/HMGET/HDEL/HEXISTS/HSTRLEN/ZSCORE/ZRANK/ZREVRANK/ZREM（v1.47.0）+ GEODIST/GEOPOS/GEOHASH/GEORADIUSBYMEMBER（v1.48.0）回 nil/:0/decode-fail |
 | ⚙️ **键名上限 ~2046B**（超大键 read/no-op 回 backend-error 而非 absent） | 对 name 超 ~2046B 的键，`EXISTS`/`TYPE`/`DEL`/`TOUCH`/`TTL`/`PTTL` 等回 `ERR backend error, retry later`；Redis 视为不存在回 :0/none/:-2 | 键名进 DynamoDB **分区键**（`{db}:` 前缀 + name），分区键**硬上限 2048B**，故超 ~2046B 的键 GetItem/Query 直接 ValidationException | 与成员-SK 同类平台限。但 >2046B 的键极病态（真实客户端几乎不会用）、且要在 8+ 个 key-命令 handler 各加 `keyStorable` 短路，价值/成本不划算，**记录不修**（如需可仿 `memberStorable` 加 `keyStorable` 短路） |
 | ❌ **浮点精度 float64 vs long double** | zset 分数 / INCRBYFLOAT 用 Go `float64`（IEEE754 双精，~15–17 位有效）；Redis 用 80-bit x87 long double（~18–19 位）→ ZSCORE 回读第 17 位后可不同、多次累加漂移。**INCRBYFLOAT/HINCRBYFLOAT 回复格式**自 v1.49.0 起用**混合策略**（最短往返形式优先，仅亚 1e-17 量级退回 `%.17f`+trim），常用人类小数（0.1/0.3/3.3/100.001/3.14159/-0.1）逐字节对齐 Redis；残留仅 3 个真地板：`5e-18`（17/18 位小数舍入边界）、累加漂移（`0.1×3`）、`>17` 有效位噪声（`1234.5678`） | Redis 分数是 long double；redimos 的分数**必须落 DynamoDB Number 属性**并进 `skN` 数值索引排序，Go 侧用 float64 承载 | 「换 `big.Float`」只治精度、**不治范围**（Number 域仍限 1e-130..1e125，见下），且 `big.Float` 无法进 DynamoDB 数值 LSI 排序。差分已用 `eqFloatClose` 容忍累加漂移；第 17 位差异现实无感知，**低价值**，不修 |
+| ❌ **native 浮点十进制累加 vs Redis/CAS** | native 的有限非零 `INCRBYFLOAT`/`HINCRBYFLOAT` 在 absent/Number 上用 DynamoDB 十进制 `ADD`，而 CAS 每次用 Go float64、Redis 用 long double；多次累加末位可不同。例如 128 次 `0.1`，native 为 `12.8`，CAS 为 `12.79999999999997`。回复/读取仍统一按 Redis 文本规则规范化，`4.00→4`、亚 1e-17 量级舍入和浮点后整数错误已对齐；DynamoDB 范围/精度不支持时回退 CAS | Redis long double、Go binary64 与 DynamoDB 38 位十进制采用不同表示及舍入；原子 ADD 无法在服务端复刻客户端每次 float64/long-double 格式化后再舍入的完整序列 | 要逐位一致只能放弃该快路径、全部读改写 CAS；用户已授权 native 下尽最大努力对齐并放弃剩余边角。常用小数、回复与存储一致性保留，累加算术末位差异记录不修 |
 | ❌ **INCRBYFLOAT 长双精度域**（float64 vs long double 的**范围**，非精度） | 字符串 `INCRBYFLOAT`/`HINCRBYFLOAT` 的增量或已存值若有限但超 `float64` 域（`1e309`/`1e400`，介于 ~1.8e308 与 ~1.19e4932 之间）→ redimos 回 `ERR value is not a valid float`；Redis 3.2 **接受并返回该 ~1e400 十进制**（v1.45.0 起明确记录:此前 `parseFloatArg` 注释误称 Redis 也拒 1e400，实为把 double 的 `HUGE_VAL` 误当 long double 的 `HUGE_VALL`) | Redis 用 `strtold` 解析进 **80-bit x87 long double**（域达 ~1.19e4932），仅 `errno==ERANGE` 才拒;redimos 的 `ParseFloat`=`strconv.ParseFloat(s,64)`,任何超 float64 max 的量级都回 `(+Inf, ErrRange)`→拒,且 `IncrByFloat` 算术是 float64（`1e308+1e308=+Inf`） | 与 §4.1 精度行同源:彻底修需把增量+已存值都换 `big.Float`（或 long double 仿真）解析、算术、并**复刻 Redis long-double 的舍入与十进制格式化**——成本高;且真实边界是 ~1.19e4932（`1e4900` 收、`1e4933` 两端都拒），纯 ultra-edge。**接受不修** |
 | ❌ **数值域 DynamoDB Number** | ZADD/ZINCRBY 的 ±inf/NaN/超大分值不落库：`storeScore` **确定性拒**——±inf→`ERR ... not a finite number`，**有限但 >Number 域（1e126..1e308，含 1e400）→`ERR value is out of range`**（v1.42.0：此前这些有限超域值会穿透后端回误导性 `backend error` 且多对 ZADD **撕裂写**成员落库但 ZCARD=0；现写前拒、无撕裂）；`-0` 归一化为 `0`（Redis 保留 `-0`）。⚙️ **残留 ultra-edge**：`storeScore` 只校验**输入分数**域，而 `ZINCRBY`/`ZADD INCR` 是 DynamoDB 原生 `ADD`——两个各自合法的输入**累加结果**超域（如 `9e125 + 9e125 = 1.8e126`）时后端 Number-overflow 透传成通用 `backend error`（非确定性 out-of-range），旧值不变。修需在 `ZIncrBy` 写前读回并预判结果域（有界成本，但纯 ultra-edge，暂记录不修） | zset 分数存 DynamoDB **Number** 并进 `skN` LSI 做区间/排序；Number 域 = 1e-130..1e125、38 位精度、**无 inf/NaN/-0** | 分数不进 Number 就无法用 DynamoDB 原生排序做 `ZRANGEBYSCORE`，只能全量取到内存排序（丧失索引下推、大 zset 爆内存）。**能存的范围**是平台域不修；**输入边界的确定性拒 + 无撕裂**已修，累加结果域的 ultra-edge 记录不修 |
 | ❌ **TTL 秒精度**（`PTTL` 返秒的整数倍） | `PEXPIRE`/`PSETEX`/`PTTL` 精度截断到整秒（`PEXPIRE k 1500`→`PTTL` 返 1000 的整数倍）。**v1.42.0 修掉两个可修子案**：①正的亚秒 TTL 不再**瞬时删键**（曾 floor 到 0s→即过期；现抬到 `now+1`，键存活）；②超大过期时间不再 int64 溢出成 bogus 永久/负 TTL 键（现确定性即刻过期，见 §4.6） | `meta.exp` 存 epoch **秒** + 挂 DynamoDB 原生 TTL（本身秒粒度、后台删有 ~48h 延迟，读路径 lazy-expire 兜准时性）；当初亦**有意对齐 Pika v3.2.2** | 亚秒**精度**须脱离 DynamoDB 原生 TTL、自存毫秒 exp 且纯靠读路径 lazy-expire——放弃原生后台回收后冷键永不清理→堆存储。架构改，**精度本身用户拍板不修** |
@@ -205,9 +206,9 @@ Redis 单线程串行执行，每条命令原子。redimos 把命令映射为多
 | 类别 | 命令 | 是否等同 Redis 3.2 |
 |---|---|---|
 | 整数单项自增 | INCR/DECR/INCRBY/DECRBY | ✅ 原子（默认 CAS；native 可用条件 ADD，Binary 回退 CAS） |
-| 其他 String RMW | INCRBYFLOAT/APPEND/SETRANGE | ✅ 原子（CAS；浮点始终 Binary CAS，普通写仍 B） |
+| 其他 String RMW | INCRBYFLOAT/APPEND/SETRANGE | ✅ 原子（默认 CAS；native 有限非零浮点可条件 ADD，其他路径 CAS；普通写仍 B） |
 | hash 整数自增 | HINCRBY | ✅ 原子（CAS 或 native 条件 ADD；`UPDATED_OLD` 精确判定新字段） |
-| hash 浮点自增 | HINCRBYFLOAT | ✅ 原子（Binary CAS） |
+| hash 浮点自增 | HINCRBYFLOAT | ✅ 原子（默认 Binary CAS；native 有限非零增量可条件 ADD + `nf`，`UPDATED_OLD` 判定新字段） |
 | zset 分值自增 | ZINCRBY | ✅ 原子（DynamoDB 原生 ADD） |
 | 不同成员计数 | SADD/ZADD/HSET distinct | ✅ 稳态计数正确 |
 | **NX 条件写** | SET NX / SETNX | ✅ **原子（v1.9.0 起）**：单条条件 meta 写占位，并发只有一个"赢" |
@@ -216,9 +217,11 @@ Redis 单线程串行执行，每条命令原子。redimos 把命令映射为多
 | 列表计数 | LLEN vs 实际元素（并发整表 RMW） | ❌ 背离（RMW 无版本守卫，非计数写问题） |
 | 删除竞态 | delete-on-empty、DEL+重建 | ❌ 非原子（Load→DeleteMeta + 异步回收） |
 
-**可选整数计数器**：`-counter-mode=cas|native` 与嵌入式 `Options.CounterMode` 控制该路径，默认/空值为 `cas`，非法值拒绝。native 只加速上表五条整数命令；其 ADD 允许值不存在，或要求现有值为 Number 且结果保持 int64 范围，不做旧值相等 CAS。Binary 整数回退严格解析的 CAS，native 下成功改写为 N；Hash 由 `UPDATED_OLD` 判定 `isNew`，仅新字段增加 HLEN/meta.cnt。浮点、Binary 回退和其他 RMW 仍可能 CAS，不能理解为所有条件写都消失。
+**可选计数器**：`-counter-mode=cas|native` 与嵌入式 `Options.CounterMode` 控制该路径，默认/空值为 `cas`，非法值拒绝。native 整数 ADD 允许值不存在，或要求现有值为未带 `nf` 的 Number 且结果保持 int64 范围，不做旧值相等 CAS；有限非零浮点增量也可在 absent/Number 上 ADD 并设置 `nf`。Binary 和不支持的条件回退严格 CAS，native 下成功改写为 N；Hash 由 `UPDATED_OLD` 判定 `isNew`，仅新字段增加 HLEN/meta.cnt。零/非有限增量、DynamoDB 范围/精度错误、Binary 回退和其他 RMW 仍可能 CAS，不能理解为所有条件写都消失。
 
-**上线/回滚**：先部署支持 N 的 `cas` 版本，再开启 native；产生 N 后只能回滚到 N-aware CAS 版本。native 快路径不承诺兼容任意外部写入的 Number。
+**浮点存储一致性**：native 用精确旧 Number + 十进制 delta 计算回复文本，再按 Redis 规则格式化；若格式化改变数值，追加同时匹配 `#val = 精确和` 与本次 `nf` 随机代次的 best-effort 规范化 SET，避免 `1e-20` 回复为 `0` 而后续 GET 又读到 `0.00000000000000000001`。每次浮点 Number 写生成新的 16 字节 `nf`，整数 CAS 回退则在同一条写中移除它；因此后续写即使让数值绕回同一精确和，旧规范化也无法覆盖新状态。规范化写错误被忽略，因为 ADD 已成功；此时可能保留未规范化的物理 Number，但读取文本仍按同一规则生成。
+
+**上线/回滚**：先部署支持 N 的 `cas` 版本，再开启 native；产生 N 后只能回滚到 N-aware CAS 版本。native 快路径不承诺任意外部写入的 Number 与 Redis 完全等价。
 
 **SET NX / SETNX（v1.9.0 已收口）**：改用 redimo v2.0.2 的 `CreateTypeIfAbsent` —— 一条条件 `UpdateItem`（`attribute_not_exists(#t) OR #exp <= :now`）原子占住 meta 项，把"存在性判断 + 建类型"并成一步，消除了原先 `keyLive` 读 → 写之间的 TOCTOU 窗口。**实测**：30 轮 × 50 并发 SETNX 打同一新鲜键 → 每轮恰好一个 `:1`（与真 Redis 3.2 一致）；新鲜/同类型/异类型/过期键 21 项差分逐字节一致。残留仅一个崩溃窗口（占位成功后、写 value 前进程死掉 → 一个"活着的空串键"），非并发正确性问题,且与所有 redimos 写共用惰性回收兜底。
 
@@ -286,7 +289,7 @@ HyperLogLog 是存在 Redis String 里的 "HYLL" blob;和 BIT 一样 **纯命令
 
 三条核心性质写成常规 Go 测试,走**真实 redimo→DynamoDB 路径**(非内存 fake),用环境变量 gate —— 裸 `go test ./...` 自动 skip,Docker harness 里跑:
 
-- 环境:`REDIMOS_PROXY_ADDR`(必填,如 `rdms-proxy:6380`)、`REDIMOS_REDIS_ORACLE`(差分测试用,如 `redimos-redis32:6379`)。
+- 环境:`REDIMOS_PROXY_ADDR`(必填,如 `rdms-proxy:6380`)、`REDIMOS_REDIS_ORACLE`(差分测试用,如 `redimos-redis32:6379`)。`REDIMOS_INTEGRATION_COMMAND_TIMEOUT` 设置单条命令读写截止（默认 10s）；真实 AWS 大集合用例可显式提高。`REDIMOS_INTEGRATION_TTL_TOLERANCE` 为 TTL/PTTL 比较及短过期用例增加云端时序余量（默认 0，不改变本地断言）。读写错误后测试客户端会关闭连接，并在下一条命令前重连，避免迟到回复被误记为下一条命令结果；出错的命令本身不会自动重放。
 - **`charset_test.go`（全字符集）**:string 值/key 名、hash 字段+值、set/zset 成员、list 元素,全部对 **256 个单字节 + 0..255 全序列 + 内嵌 CRLF/NUL/RESP 注入样本** 做逐字节往返;实测全绿。
 - **`atomicity_test.go`（命令原子性）**:SETNX 20 轮×40 并发**恰好一个 `:1`**;INCR 16 路并发下**计数器 == 已确认 INCR 数**(CAS 从不丢/重已确认的更新;高争用下少量 INCR 会耗尽有界重试返回可重试错误,与 Redis 单线程不同,已在日志中标注)。
 - **`differential_test.go`（差分一致性）**:83 次 redimo 后端命令回复(string/key/hash/list/set/zset/BIT/HLL,只取顺序确定的)对真 Redis 3.2 **逐字节一致**。v1.22.0 起新增覆盖 LREM 高位下标数值序(重复项落在 `"10"<"2"` 字符串序边界)、ZRANGEBYLEX/ZREVRANGEBYLEX `- +`、ZLEXCOUNT `- +`/有界——复验代理的词法/秩范围路径经 redimo v2.3.0 `#meta` 前缀变更后仍与 Redis 逐字节一致且不泄漏/多算 `#meta`。
@@ -295,7 +298,7 @@ HyperLogLog 是存在 Redis String 里的 "HYLL" blob;和 BIT 一样 **纯命令
 
 2026-12-16 按 `router_storage.go` 注册表重新做命令级覆盖审计：114 条存储命令均有至少一条真 Redis 3.2 oracle 用例，补齐了 `TOUCH`、`GEORADIUS_RO`、`GEORADIUSBYMEMBER_RO` 成功路径和 `PFDEBUG GETREG`；42 条显式拒绝命令全部检查专属错误及拒绝后的连接可用性。`HMGET` 必须保持参数顺序和 nil 对应关系，不再使用无序比较；`HGETALL`/`WITHSCORES` 使用保持 field-value/member-score 配对的比较，null 与空数组/空串不再混同。
 
-同一套 `test/integration/` 分别以 `-counter-mode cas` 和 `native` 启动两个独立表的代理执行，并要求 oracle `INFO server` 报告 `redis_version:3.2.x`。跨 DB String/Hash 整数计数器、Hash 计数器 TTL 保留也纳入公共差分套件，因此两种模式都会执行。2026-12-16 实测两种模式各 253 个顶层测试通过，无 skip/fail。
+同一套 `test/integration/` 分别以 `-counter-mode cas` 和 `native` 启动两个独立表的代理执行，并要求 oracle `INFO server` 报告 `redis_version:3.2.x`。跨 DB String/Hash 整数计数器、Hash 计数器 TTL 保留，以及 `4.00→4`、极小值舍入、浮点后整数命令和 HLEN 的浮点存储规范化均纳入公共差分套件，因此两种模式都会执行。2026-12-16 真实 AWS 验收按当前清单对两种模式各执行完全部 **248 个顶层测试**；115 分钟整包超时后的剩余项逐测试续跑，首轮剩余失败项随后全部定向复跑通过。CAS 的 4 项复跑耗时 740.410 秒，native 的 5 项复跑耗时 757.883 秒。该结论是“完整分段覆盖 + 失败项复跑通过”，不伪装成一次不间断的 248/248 全绿运行。
 
 服务器探测类命令按实际兼容目标区分：`PING/ECHO/SELECT/HELLO/AUTH/QUIT` 和可确定的持久化/复制回复做双端比较；`COMMAND`、`COMMAND COUNT`、`CLIENT LIST`、`DBSIZE`、`BGREWRITEAOF` 是文档化的客户端兜底 stub，测试分别锁定代理返回值和 Redis 3.2 的真实返回形状，不把它们误报为逐字节一致；`TIME/LASTSAVE/INFO` 使用值域、时间容差或必需字段断言。
 
@@ -340,7 +343,7 @@ HyperLogLog 是存在 Redis String 里的 "HYLL" blob;和 BIT 一样 **纯命令
 > **这 3 个维度补的是「正交轴」**:A–P 按**命令族/关注点**切,而「大小写」「空串」「整数边界值」是**横切多个命令位置**的值——采样式检测天然漏(如 `SCAN ""` 游标 11 轮才被发现),须**穷举矩阵**覆盖。见 §2 v1.52.0/v1.52.1/v1.54.0。
 
 **三处已知、经实测刻画的分歧(非 bug,平台/设计所限,均已记录)**:
-1. **浮点累加精度**:Redis 用 C `long double`(80 位)做 INCRBYFLOAT/ZINCRBY/HINCRBYFLOAT 累加,Go 只有 `float64`(64 位),结果在第 ~17 位有效数字分叉(如 `5003.1` vs `5003.10000000000000009`)。**直接分值存取/格式化逐字节一致**,仅累加分叉;测试改用 `eqFloatClose` 数值容差断言并记录。
+1. **浮点累加精度**:Redis 用 C `long double`(常见 x86-64 为 80 位)做 INCRBYFLOAT/ZINCRBY/HINCRBYFLOAT 累加，CAS 用 Go `float64`，native 快路径用 DynamoDB 十进制 ADD，结果可在末位分叉(如 `5003.1` vs `5003.10000000000000009`；128 次 `0.1` 时 native `12.8` vs CAS `12.79999999999997`)。**直接分值存取及常用浮点回复/存储格式化逐字节一致**，累加算术差异保留；差分对已知漂移用 `eqFloatClose`，新 native 并发测试按十进制精确计数断言。
 2. **TTL 亚秒精度**:redimos TTL 为**秒精度**(对齐 Pika v3.2.2),`PEXPIRE 200ms` 会向下取整、瞬时过期,与 Redis 毫秒精度不同。秒级过期两端一致。
 3. **负零归一化**(真 DynamoDB 实测才现):DynamoDB 的 Number 类型把 `-0` 归一化为 `0`,而 Redis 保留 `-0`——`ZADD -0` 后 `ZSCORE` 代理回 `0`、Redis 回 `-0`。**本地模拟器不归一化,把这点藏了**;真后端暴露。极端边角,`numeric_test.go` 已排除 `-0` 并注明。
 

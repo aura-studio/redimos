@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"os"
 	"reflect"
 	"sort"
 	"strconv"
@@ -129,8 +130,21 @@ func bulkFloat(reply []byte) (float64, bool) {
 
 // eqIntClose compares two integer (:N) replies within tol, for values that can drift by a
 // small amount between the two endpoints (a countdown TTL straddling a second boundary).
+// REDIMOS_INTEGRATION_TTL_TOLERANCE adds an explicit cloud-clock allowance without
+// weakening the default local differential assertions.
 func (d *differ) eqIntClose(desc string, tol int64, args ...[]byte) {
 	d.n++
+	if value := os.Getenv("REDIMOS_INTEGRATION_TTL_TOLERANCE"); value != "" {
+		extra, err := time.ParseDuration(value)
+		if err != nil || extra < 0 {
+			d.t.Fatalf("invalid REDIMOS_INTEGRATION_TTL_TOLERANCE %q", value)
+		}
+		if len(args) > 0 && string(args[0]) == "PTTL" {
+			tol += int64(extra / time.Millisecond)
+		} else {
+			tol += int64(extra / time.Second)
+		}
+	}
 	rp := d.p.do(args...)
 	ro := d.o.do(args...)
 	ip, okp := intReply(rp)
@@ -193,8 +207,8 @@ func (d *differ) eqRawFresh(desc string, payload []byte) {
 	oo := dial(d.t, oracleAddr(d.t))
 	rp := pp.raw(payload)
 	ro := oo.raw(payload)
-	_ = pp.conn.Close()
-	_ = oo.conn.Close()
+	pp.invalidate()
+	oo.invalidate()
 	if !bytes.Equal(rp, ro) {
 		d.t.Errorf("%s (fresh)\n  payload=%q\n  proxy =%q\n  oracle=%q", desc, payload, rp, ro)
 	}

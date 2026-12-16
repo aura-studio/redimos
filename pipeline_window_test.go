@@ -52,7 +52,7 @@ func TestNewClientRejectsBadPipelineOptions(t *testing.T) {
 	}
 	for _, tc := range bad {
 		t.Run(tc.name, func(t *testing.T) {
-			_, closer, err := redimos.NewClient(ddb, tc.opts)
+			_, closer, err := newEmbeddedClient(ddb, tc.opts)
 			if err == nil {
 				_ = closer.Close()
 				t.Fatal("want an error")
@@ -78,7 +78,7 @@ func TestNewClientPipelineWindow(t *testing.T) {
 
 		o.Table = table
 		o.AutoCreate = true
-		client, closer, err := redimos.NewClient(ddb, o)
+		client, closer, err := newEmbeddedClient(ddb, o)
 		if err != nil {
 			t.Fatalf("NewClient: %v", err)
 		}
@@ -139,7 +139,7 @@ func TestNewClientPipelineWindow(t *testing.T) {
 func TestNewClientPipelineWindowAvoidsReadTimeout(t *testing.T) {
 	endpoint, table := ddbEndpoint(t)
 	ddb := newDDB(t, endpoint)
-	client, closer, err := redimos.NewClient(ddb, redimos.Options{
+	client, closer, err := newEmbeddedClient(ddb, redimos.Options{
 		Table: table, AutoCreate: true, PipelineWindow: 256, PipelineShards: 16,
 	})
 	if err != nil {

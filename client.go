@@ -53,9 +53,10 @@ type Options struct {
 	// "strong".
 	Consistency string
 
-	// CounterMode selects the String and Hash integer counter implementation: "cas"
-	// (the default) uses conditional writes, while "native" uses DynamoDB-native
-	// integer increments. Empty selects "cas"; any other value is rejected.
+	// CounterMode selects the String and Hash counter implementation: "cas" (the
+	// default) uses conditional writes, while "native" uses DynamoDB ADD where
+	// numeric semantics permit and retains CAS fallbacks. Empty selects "cas";
+	// any other value is rejected.
 	CounterMode string
 
 	// MultiDB permits SELECT of a non-zero logical DB index (mapping keys to a

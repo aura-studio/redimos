@@ -7,6 +7,8 @@
 //
 //	REDIMOS_PROXY_ADDR   host:port of a running redimos proxy (required; else skip)
 //	REDIMOS_REDIS_ORACLE host:port of a real Redis 3.2 (optional; differential only)
+//	REDIMOS_INTEGRATION_COMMAND_TIMEOUT per-command deadline (default 10s)
+//	REDIMOS_INTEGRATION_TTL_TOLERANCE extra TTL/PTTL clock tolerance (default 0)
 //
 // Three properties are covered, one file each:
 //   - charset_test.go      — every value/member/key is byte-for-byte binary-safe
@@ -78,24 +80,55 @@ func oracleAddr(t *testing.T) string {
 // returns the RAW bytes of each reply, which is exactly what byte-for-byte
 // differential and binary-safety assertions need.
 type respConn struct {
-	conn net.Conn
-	r    *bufio.Reader
+	t       *testing.T
+	addr    string
+	conn    net.Conn
+	r       *bufio.Reader
+	timeout time.Duration
 }
 
 func dial(t *testing.T, addr string) *respConn {
 	t.Helper()
-	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-	if err != nil {
-		t.Fatalf("dial %s: %v", addr, err)
+	timeout := 10 * time.Second
+	if value := os.Getenv("REDIMOS_INTEGRATION_COMMAND_TIMEOUT"); value != "" {
+		parsed, err := time.ParseDuration(value)
+		if err != nil || parsed <= 0 {
+			t.Fatalf("invalid REDIMOS_INTEGRATION_COMMAND_TIMEOUT %q", value)
+		}
+		timeout = parsed
 	}
-	t.Cleanup(func() { _ = conn.Close() })
-	return &respConn{conn: conn, r: bufio.NewReader(conn)}
+	c := &respConn{t: t, addr: addr, timeout: timeout}
+	c.connect()
+	t.Cleanup(func() { c.invalidate() })
+	return c
+}
+
+func (c *respConn) connect() {
+	c.t.Helper()
+	if c.conn != nil {
+		return
+	}
+	conn, err := net.DialTimeout("tcp", c.addr, 5*time.Second)
+	if err != nil {
+		c.t.Fatalf("dial %s: %v", c.addr, err)
+	}
+	c.conn = conn
+	c.r = bufio.NewReader(conn)
+}
+
+func (c *respConn) invalidate() {
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+	c.conn = nil
+	c.r = nil
 }
 
 // do sends a command as a RESP array of bulk strings and returns the raw bytes of
 // the single reply. Arguments are binary-safe.
 func (c *respConn) do(args ...[]byte) []byte {
-	_ = c.conn.SetDeadline(time.Now().Add(10 * time.Second))
+	c.connect()
+	_ = c.conn.SetDeadline(time.Now().Add(c.timeout))
 	var b []byte
 	b = append(b, '*')
 	b = strconv.AppendInt(b, int64(len(args)), 10)
@@ -108,10 +141,12 @@ func (c *respConn) do(args ...[]byte) []byte {
 		b = append(b, '\r', '\n')
 	}
 	if _, err := c.conn.Write(b); err != nil {
+		c.invalidate()
 		return []byte("WRITE-ERR: " + err.Error())
 	}
 	reply, err := readReply(c.r)
 	if err != nil {
+		c.invalidate()
 		return []byte("READ-ERR: " + err.Error())
 	}
 	return reply
@@ -122,12 +157,15 @@ func (c *respConn) do(args ...[]byte) []byte {
 // bytes of ONE reply. It is the wire-level counterpart to do() for dimension Q, where
 // do()'s canonical array framing cannot express the input under test. Binary-safe.
 func (c *respConn) raw(payload []byte) []byte {
-	_ = c.conn.SetDeadline(time.Now().Add(10 * time.Second))
+	c.connect()
+	_ = c.conn.SetDeadline(time.Now().Add(c.timeout))
 	if _, err := c.conn.Write(payload); err != nil {
+		c.invalidate()
 		return []byte("WRITE-ERR: " + err.Error())
 	}
 	reply, err := readReply(c.r)
 	if err != nil {
+		c.invalidate()
 		return []byte("READ-ERR: " + err.Error())
 	}
 	return reply
@@ -137,14 +175,17 @@ func (c *respConn) raw(payload []byte) []byte {
 // n replies, concatenating their raw bytes so the comparison covers pipelining reply
 // ORDER and framing, not just individual replies.
 func (c *respConn) rawReplies(payload []byte, n int) []byte {
-	_ = c.conn.SetDeadline(time.Now().Add(10 * time.Second))
+	c.connect()
+	_ = c.conn.SetDeadline(time.Now().Add(c.timeout))
 	if _, err := c.conn.Write(payload); err != nil {
+		c.invalidate()
 		return []byte("WRITE-ERR: " + err.Error())
 	}
 	var out []byte
 	for i := 0; i < n; i++ {
 		reply, err := readReply(c.r)
 		if err != nil {
+			c.invalidate()
 			return append(out, []byte("READ-ERR: "+err.Error())...)
 		}
 		out = append(out, reply...)

@@ -108,3 +108,30 @@ func TestRedis32CountersAcrossDBAndTTL(t *testing.T) {
 	d.eq("GET DB2 counter", bs("GET"), key)
 	d.eq("HGET DB2 counter", bs("HGET"), hash, bs("field"))
 }
+
+func TestRedis32FloatCounterStorageNormalization(t *testing.T) {
+	d := newDiffer(t)
+	key, tiny, hash := d.k("float-native"), d.k("float-tiny"), d.k("float-hash")
+
+	d.eq("INCRBYFLOAT creates decimal", bs("INCRBYFLOAT"), key, bs("1.25"))
+	d.eq("INCRBYFLOAT normalizes scale", bs("INCRBYFLOAT"), key, bs("2.75"))
+	d.eq("GET normalized float", bs("GET"), key)
+	d.eq("INCR integral float", bs("INCR"), key)
+	d.eq("INCRBYFLOAT makes fraction", bs("INCRBYFLOAT"), key, bs("-0.5"))
+	d.eq("INCR rejects fraction", bs("INCR"), key)
+	d.eq("failed INCR preserves fraction", bs("GET"), key)
+
+	d.eq("INCRBYFLOAT rounds tiny result", bs("INCRBYFLOAT"), tiny, bs("1e-20"))
+	d.eq("GET rounded tiny result", bs("GET"), tiny)
+	d.eq("INCR rounded tiny result", bs("INCR"), tiny)
+
+	d.eq("HINCRBYFLOAT creates decimal", bs("HINCRBYFLOAT"), hash, bs("field"), bs("1.25"))
+	d.eq("HINCRBYFLOAT normalizes scale", bs("HINCRBYFLOAT"), hash, bs("field"), bs("2.75"))
+	d.eq("HGET normalized float", bs("HGET"), hash, bs("field"))
+	d.eq("HLEN native float", bs("HLEN"), hash)
+	d.eq("HINCRBY integral float", bs("HINCRBY"), hash, bs("field"), bs("1"))
+	d.eq("HINCRBYFLOAT makes fraction", bs("HINCRBYFLOAT"), hash, bs("field"), bs("-0.5"))
+	d.eq("HINCRBY rejects fraction", bs("HINCRBY"), hash, bs("field"), bs("1"))
+	d.eq("failed HINCRBY preserves fraction", bs("HGET"), hash, bs("field"))
+	d.eq("HLEN after float errors", bs("HLEN"), hash)
+}

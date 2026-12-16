@@ -28,7 +28,7 @@ func TestCommandCoverage(t *testing.T) {
 	endpoint, table := ddbEndpoint(t)
 	ddb := newDDB(t, endpoint)
 
-	client, closer, err := redimos.NewClient(ddb, redimos.Options{Table: table, MultiDB: true})
+	client, closer, err := newEmbeddedClient(ddb, redimos.Options{Table: table, MultiDB: true})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -257,10 +257,10 @@ func TestCommandCoverage(t *testing.T) {
 	}
 
 	type result struct {
-		name     string
-		usable   bool
-		reason   string // classification bucket for NOT-USABLE
-		errText  string // raw reply error, if any
+		name    string
+		usable  bool
+		reason  string // classification bucket for NOT-USABLE
+		errText string // raw reply error, if any
 	}
 	byFamily := map[string][]result{}
 

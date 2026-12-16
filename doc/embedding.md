@@ -77,7 +77,7 @@ strongly-consistent proxy over the redimo default table.
 | --- | --- | --- |
 | `Table` | DynamoDB single-table name. | redimo default table |
 | `Consistency` | `"strong"` (reads its own writes, like Redis) or `"eventual"`. | `"strong"` |
-| `CounterMode` | `"cas"` or `"native"` String/Hash integer counters; empty selects `"cas"`. Any other non-empty value is rejected during construction. | `""` (`"cas"`) |
+| `CounterMode` | `"cas"` or `"native"` String/Hash counters; empty selects `"cas"`. Any other non-empty value is rejected during construction. | `""` (`"cas"`) |
 | `MultiDB` | Permit `SELECT` of a non-zero DB index (keys map to a `d{n}:` prefix). | `false` |
 | `Databases` | Logical DB count `SELECT` accepts when `MultiDB` is set: valid index `[0, Databases)`. | `16` |
 | `MaxCollectionResult` | Cap members a whole-collection reply (HGETALL/SMEMBERS/LRANGE/…) may materialize; `0` disables. | `0` |
@@ -90,18 +90,33 @@ strongly-consistent proxy over the redimo default table.
 
 `CounterMode` is scoped to this Store. Empty and `"cas"` preserve the existing
 Binary CAS behavior; any non-empty value other than `"cas"` or `"native"` is
-rejected before serving resources are created. `"native"` accelerates only INCR,
-DECR, INCRBY, DECRBY, and HINCRBY. Its DynamoDB `ADD` condition permits an absent
-value, or requires Number type and an int64-safe result range; it is not an
-old-value equality CAS. `UPDATED_OLD` supplies Hash field existence so HLEN and
-`meta.cnt` increase only when HINCRBY creates a field.
+rejected before serving resources are created. `"native"` uses conditional
+DynamoDB ADD for INCR, DECR, INCRBY, DECRBY, and HINCRBY when the value is absent
+or an unmarked Number and the result stays in int64. It also uses ADD for finite,
+nonzero INCRBYFLOAT/HINCRBYFLOAT deltas on absent or Number values. Neither path
+uses old-value equality CAS. `UPDATED_OLD` supplies Hash field existence so HLEN
+and `meta.cnt` increase only when a command creates a field.
 
 Binary integers use the strict CAS fallback and are written back as Number on
-success in native mode. Both modes read Binary (`B`) and Number (`N`), while
-ordinary SET/HSET/GETSET/APPEND/SETRANGE writes remain Binary. INCRBYFLOAT and
-HINCRBYFLOAT always remain Binary CAS, and other RMW paths can still use CAS;
-native does not eliminate all conditional writes. The native fast-path contract
-covers redimos-produced integer Number values, not arbitrary external Numbers.
+success in native mode. That conditional write also removes any old `nf`, so a
+later integer can re-enter native ADD. A successful finite Binary float CAS
+becomes a Number with a fresh 16-byte random `nf` generation marker. Integer ADD
+excludes marked values, so an integer command cannot modify a fractional value
+before strict parsing rejects it. Zero/nonfinite deltas, Binary type mismatches,
+and DynamoDB Number range or precision errors retain CAS behavior. Both modes
+read Binary (`B`) and Number (`N`), while ordinary
+SET/HSET/GETSET/APPEND/SETRANGE writes remain Binary.
+
+Float replies and reads use Redis-style decimal normalization (`4.00` becomes
+`4`; `1e-20` becomes `0`). If normalization changes the numeric value, native
+mode issues a second, best-effort conditional SET after ADD. It must match both
+the exact sum and the ADD's generation marker, so a later update cannot be
+overwritten even if another writer changes the number and then changes it back.
+Native decimal accumulation can diverge in its last digits from CAS float64
+accumulation and Redis long double accumulation.
+DynamoDB's 38-digit Number range/precision and non-finite-value limits remain
+compatibility boundaries; native does not eliminate all conditional writes or
+guarantee equivalence for arbitrary external Numbers.
 
 Deploy the N-aware build in CAS mode before enabling native. After native mode
 has produced Number values, roll back only to an N-aware CAS build, never to a

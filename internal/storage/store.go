@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync/atomic"
 
 	redimo "github.com/aura-studio/redimo/v2"
@@ -724,7 +725,7 @@ type Store interface {
 	HScan(ctx context.Context, pk string, lek map[string]types.AttributeValue, limit int32) (fields []HField, nextLEK map[string]types.AttributeValue, err error)
 }
 
-// CounterMode selects the String and Hash integer counter implementation.
+// CounterMode selects the String and Hash counter implementation.
 type CounterMode string
 
 const (
@@ -754,7 +755,14 @@ func scalarBytes(rv redimo.Value) []byte {
 	case *types.AttributeValueMemberB:
 		return value.Value
 	case *types.AttributeValueMemberN:
-		return []byte(value.Value)
+		raw := []byte(value.Value)
+		if _, err := parseStoredInt(raw); err == nil {
+			return raw
+		}
+		if f, err := strconv.ParseFloat(value.Value, 64); err == nil {
+			return formatRedisFloat(f)
+		}
+		return raw
 	default:
 		return nil
 	}

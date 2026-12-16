@@ -3,6 +3,7 @@ package redimos_test
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"runtime"
 	"strconv"
@@ -40,24 +41,44 @@ func ddbEndpoint(t *testing.T) (endpoint, table string) {
 	return endpoint, table
 }
 
-// newDDB builds a *dynamodb.Client pointed at the local endpoint with dummy static
-// credentials, mirroring the -endpoint-url convenience the TCP binary offers.
+// newDDB uses dummy credentials for Local by default. Setting AWS_PROFILE and
+// REDIMOS_DDB_REGION allows the same suite to run against a real DynamoDB endpoint.
 func newDDB(t *testing.T, endpoint string) *dynamodb.Client {
 	t.Helper()
-	cfg, err := config.LoadDefaultConfig(context.Background(),
-		config.WithRegion("us-east-1"),
-		config.WithCredentialsProvider(aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+	region := os.Getenv("REDIMOS_DDB_REGION")
+	if region == "" {
+		region = "us-east-1"
+	}
+	loadOpts := []func(*config.LoadOptions) error{config.WithRegion(region)}
+	if profile := os.Getenv("AWS_PROFILE"); profile != "" {
+		loadOpts = append(loadOpts, config.WithSharedConfigProfile(profile))
+	} else {
+		loadOpts = append(loadOpts, config.WithCredentialsProvider(aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
 			return aws.Credentials{AccessKeyID: "dummy", SecretAccessKey: "dummy", Source: "test"}, nil
-		})),
-		config.WithEndpointResolverWithOptions(aws.EndpointResolverWithOptionsFunc(
-			func(service, region string, _ ...interface{}) (aws.Endpoint, error) {
-				return aws.Endpoint{URL: endpoint, PartitionID: "aws", SigningRegion: "us-east-1"}, nil
-			})),
-	)
+		})))
+	}
+	loadOpts = append(loadOpts, config.WithEndpointResolverWithOptions(aws.EndpointResolverWithOptionsFunc(
+		func(service, region string, _ ...interface{}) (aws.Endpoint, error) {
+			return aws.Endpoint{URL: endpoint, PartitionID: "aws", SigningRegion: region}, nil
+		})))
+	cfg, err := config.LoadDefaultConfig(context.Background(), loadOpts...)
 	if err != nil {
 		t.Fatalf("load aws config: %v", err)
 	}
 	return dynamodb.NewFromConfig(cfg)
+}
+
+func newEmbeddedClient(ddb *dynamodb.Client, opts redimos.Options) (*redis.Client, io.Closer, error) {
+	client, closer, err := redimos.NewClient(ddb, opts)
+	if err == nil && os.Getenv("AWS_PROFILE") != "" {
+		options := client.Options()
+		// NewClient already normalized options, so zero now means exactly one attempt.
+		options.MaxRetries = 0
+		options.ReadTimeout = 60 * time.Second
+		options.WriteTimeout = 60 * time.Second
+		options.PoolTimeout = 65 * time.Second
+	}
+	return client, closer, err
 }
 
 // TestInProcessClient_Commands drives the standard go-redis client over the in-memory
@@ -67,7 +88,7 @@ func TestInProcessClient_Commands(t *testing.T) {
 	endpoint, table := ddbEndpoint(t)
 	ddb := newDDB(t, endpoint)
 
-	client, closer, err := redimos.NewClient(ddb, redimos.Options{Table: table})
+	client, closer, err := newEmbeddedClient(ddb, redimos.Options{Table: table})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -139,7 +160,7 @@ func TestInProcessClient_SynchronousDelete(t *testing.T) {
 	endpoint, table := ddbEndpoint(t)
 	ddb := newDDB(t, endpoint)
 
-	client, closer, err := redimos.NewClient(ddb, redimos.Options{Table: table})
+	client, closer, err := newEmbeddedClient(ddb, redimos.Options{Table: table})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -184,7 +205,7 @@ func TestInProcessClient_NoGoroutineLeak(t *testing.T) {
 	endpoint, table := ddbEndpoint(t)
 	ddb := newDDB(t, endpoint)
 
-	client, closer, err := redimos.NewClient(ddb, redimos.Options{Table: table, PipelineWindow: 16, PipelineShards: 4})
+	client, closer, err := newEmbeddedClient(ddb, redimos.Options{Table: table, PipelineWindow: 16, PipelineShards: 4})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -240,7 +261,7 @@ func TestInProcessClient_Pipelining(t *testing.T) {
 	endpoint, table := ddbEndpoint(t)
 	ddb := newDDB(t, endpoint)
 
-	client, closer, err := redimos.NewClient(ddb, redimos.Options{Table: table})
+	client, closer, err := newEmbeddedClient(ddb, redimos.Options{Table: table})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}

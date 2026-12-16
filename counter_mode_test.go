@@ -20,7 +20,7 @@ import (
 func TestNewClientRejectsInvalidCounterMode(t *testing.T) {
 	for _, mode := range []string{"invalid", "CAS"} {
 		t.Run(mode, func(t *testing.T) {
-			client, closer, err := redimos.NewClient(nil, redimos.Options{
+			client, closer, err := newEmbeddedClient(nil, redimos.Options{
 				Table:       "must-not-be-accessed",
 				CounterMode: mode,
 				AutoCreate:  true,
@@ -55,7 +55,7 @@ func TestNewClientCounterMode(t *testing.T) {
 		{name: "native", mode: "native", wantNative: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client, closer, err := redimos.NewClient(ddb, redimos.Options{
+			client, closer, err := newEmbeddedClient(ddb, redimos.Options{
 				Table:       table,
 				CounterMode: tc.mode,
 				AutoCreate:  true,
@@ -109,7 +109,7 @@ func TestCounterCommandSemantics(t *testing.T) {
 
 	for _, mode := range []string{"cas", "native"} {
 		t.Run(mode, func(t *testing.T) {
-			client, closer, err := redimos.NewClient(ddb, redimos.Options{Table: table, CounterMode: mode})
+			client, closer, err := newEmbeddedClient(ddb, redimos.Options{Table: table, CounterMode: mode})
 			if err != nil {
 				t.Fatalf("NewClient: %v", err)
 			}
@@ -314,7 +314,7 @@ func TestCounterModeSwitch(t *testing.T) {
 	endpoint, table := ddbEndpoint(t)
 	ddb := newDDB(t, endpoint)
 	newClient := func(mode string) *redis.Client {
-		client, closer, err := redimos.NewClient(ddb, redimos.Options{Table: table, CounterMode: mode})
+		client, closer, err := newEmbeddedClient(ddb, redimos.Options{Table: table, CounterMode: mode})
 		if err != nil {
 			t.Fatalf("NewClient(%s): %v", mode, err)
 		}
@@ -361,10 +361,184 @@ func TestCounterModeSwitch(t *testing.T) {
 	}
 }
 
+func TestNativeFloatConcurrent(t *testing.T) {
+	endpoint, table := ddbEndpoint(t)
+	ddb := newDDB(t, endpoint)
+	client, closer, err := newEmbeddedClient(ddb, redimos.Options{Table: table, CounterMode: "native"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = closer.Close(); _ = client.Close() }()
+	ctx := context.Background()
+	prefix := fmt.Sprintf("inproc:native-float-concurrent:%d", time.Now().UnixNano())
+	key, hash := prefix+":string", prefix+":hash"
+	defer func() { _ = client.Del(ctx, key, hash).Err() }()
+
+	const workers, iterations = 8, 16
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*2)
+	for _, kind := range []string{"string", "hash"} {
+		kind := kind
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < iterations; j++ {
+					var err error
+					if kind == "string" {
+						err = client.IncrByFloat(ctx, key, 0.1).Err()
+					} else {
+						err = client.HIncrByFloat(ctx, hash, "field", 0.1).Err()
+					}
+					if err != nil {
+						errCh <- fmt.Errorf("%s float increment: %w", kind, err)
+						return
+					}
+				}
+			}()
+		}
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+	if t.Failed() {
+		return
+	}
+	want := float64(workers*iterations) / 10
+	got, err := client.Get(ctx, key).Float64()
+	if err != nil || got != want {
+		t.Fatalf("concurrent String float = %v, %v; want %v", got, err, want)
+	}
+	got, err = client.HGet(ctx, hash, "field").Float64()
+	if err != nil || got != want {
+		t.Fatalf("concurrent Hash float = %v, %v; want %v", got, err, want)
+	}
+	if count, err := client.HLen(ctx, hash).Result(); err != nil || count != 1 {
+		t.Fatalf("concurrent Hash HLEN = %d, %v; want 1", count, err)
+	}
+}
+
+func TestNativeFloatCounterSemantics(t *testing.T) {
+	endpoint, table := ddbEndpoint(t)
+	ddb := newDDB(t, endpoint)
+	newClient := func(mode string) *redis.Client {
+		client, closer, err := newEmbeddedClient(ddb, redimos.Options{Table: table, CounterMode: mode})
+		if err != nil {
+			t.Fatalf("NewClient(%s): %v", mode, err)
+		}
+		t.Cleanup(func() { _ = closer.Close(); _ = client.Close() })
+		return client
+	}
+	native := newClient("native")
+	cas := newClient("cas")
+	ctx := context.Background()
+	prefix := fmt.Sprintf("inproc:native-float:%d", time.Now().UnixNano())
+	key, tiny, hash := prefix+":string", prefix+":tiny", prefix+":hash"
+	defer func() { _ = native.Del(ctx, key, tiny, hash).Err() }()
+
+	if got, err := native.IncrByFloat(ctx, key, 1.25).Result(); err != nil || got != 1.25 {
+		t.Fatalf("first INCRBYFLOAT = %v, %v", got, err)
+	}
+	if got, err := native.IncrByFloat(ctx, key, 2.75).Result(); err != nil || got != 4 {
+		t.Fatalf("second INCRBYFLOAT = %v, %v; want 4", got, err)
+	}
+	if got, err := native.Get(ctx, key).Result(); err != nil || got != "4" {
+		t.Fatalf("GET normalized Number = %q, %v; want 4", got, err)
+	}
+	if got, err := cas.Get(ctx, key).Result(); err != nil || got != "4" {
+		t.Fatalf("CAS GET native Number = %q, %v; want 4", got, err)
+	}
+	raw, err := ddb.GetItem(ctx, &dynamodb.GetItemInput{
+		TableName:      aws.String(table),
+		ConsistentRead: aws.Bool(true),
+		Key: map[string]types.AttributeValue{
+			"pk": &types.AttributeValueMemberB{Value: []byte(key)},
+			"sk": &types.AttributeValueMemberB{Value: []byte{0}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	number, ok := raw.Item["val"].(*types.AttributeValueMemberN)
+	if !ok {
+		t.Fatalf("float val = %T, want Number", raw.Item["val"])
+	}
+	if f, err := strconv.ParseFloat(number.Value, 64); err != nil || f != 4 {
+		t.Fatalf("physical float = %q, %v; want numeric 4", number.Value, err)
+	}
+	if marker, ok := raw.Item["nf"].(*types.AttributeValueMemberB); !ok || len(marker.Value) != 16 {
+		t.Fatalf("float marker = %T(%v), want 16-byte Binary", raw.Item["nf"], raw.Item["nf"])
+	}
+	if got, err := cas.IncrByFloat(ctx, key, 0.5).Result(); err != nil || got != 4.5 {
+		t.Fatalf("CAS INCRBYFLOAT on native Number = %v, %v; want 4.5", got, err)
+	}
+	if got, err := native.IncrByFloat(ctx, key, -0.5).Result(); err != nil || got != 4 {
+		t.Fatalf("native INCRBYFLOAT after CAS write = %v, %v; want 4", got, err)
+	}
+	if got, err := native.Incr(ctx, key).Result(); err != nil || got != 5 {
+		t.Fatalf("INCR after integral float = %d, %v; want 5", got, err)
+	}
+	if got, err := native.IncrByFloat(ctx, key, -0.5).Result(); err != nil || got != 4.5 {
+		t.Fatalf("INCRBYFLOAT to fraction = %v, %v; want 4.5", got, err)
+	}
+	if err := native.Incr(ctx, key).Err(); err == nil {
+		t.Fatal("INCR fractional Number succeeded")
+	}
+	if got, err := native.Get(ctx, key).Result(); err != nil || got != "4.5" {
+		t.Fatalf("failed INCR changed float to %q, %v", got, err)
+	}
+
+	if got, err := native.IncrByFloat(ctx, tiny, 1e-20).Result(); err != nil || got != 0 {
+		t.Fatalf("tiny INCRBYFLOAT = %v, %v; want 0", got, err)
+	}
+	if got, err := native.Get(ctx, tiny).Result(); err != nil || got != "0" {
+		t.Fatalf("tiny GET = %q, %v; want 0", got, err)
+	}
+	if got, err := native.Incr(ctx, tiny).Result(); err != nil || got != 1 {
+		t.Fatalf("INCR after rounded tiny = %d, %v; want 1", got, err)
+	}
+
+	if got, err := native.HIncrByFloat(ctx, hash, "field", 1.25).Result(); err != nil || got != 1.25 {
+		t.Fatalf("first HINCRBYFLOAT = %v, %v", got, err)
+	}
+	if got, err := native.HIncrByFloat(ctx, hash, "field", 2.75).Result(); err != nil || got != 4 {
+		t.Fatalf("second HINCRBYFLOAT = %v, %v; want 4", got, err)
+	}
+	if got, err := native.HGet(ctx, hash, "field").Result(); err != nil || got != "4" {
+		t.Fatalf("HGET normalized Number = %q, %v; want 4", got, err)
+	}
+	if got, err := native.HLen(ctx, hash).Result(); err != nil || got != 1 {
+		t.Fatalf("HLEN after float = %d, %v; want 1", got, err)
+	}
+	if got, err := cas.HIncrByFloat(ctx, hash, "field", 0.5).Result(); err != nil || got != 4.5 {
+		t.Fatalf("CAS HINCRBYFLOAT on native Number = %v, %v; want 4.5", got, err)
+	}
+	if got, err := native.HIncrByFloat(ctx, hash, "field", -0.5).Result(); err != nil || got != 4 {
+		t.Fatalf("native HINCRBYFLOAT after CAS write = %v, %v; want 4", got, err)
+	}
+	if got, err := native.HIncrBy(ctx, hash, "field", 1).Result(); err != nil || got != 5 {
+		t.Fatalf("HINCRBY after integral float = %d, %v; want 5", got, err)
+	}
+	if got, err := native.HIncrByFloat(ctx, hash, "field", -0.5).Result(); err != nil || got != 4.5 {
+		t.Fatalf("HINCRBYFLOAT to fraction = %v, %v; want 4.5", got, err)
+	}
+	if err := native.HIncrBy(ctx, hash, "field", 1).Err(); err == nil {
+		t.Fatal("HINCRBY fractional Number succeeded")
+	}
+	if got, err := native.HGet(ctx, hash, "field").Result(); err != nil || got != "4.5" {
+		t.Fatalf("failed HINCRBY changed float to %q, %v", got, err)
+	}
+	if got, err := native.HLen(ctx, hash).Result(); err != nil || got != 1 {
+		t.Fatalf("HLEN after errors = %d, %v; want 1", got, err)
+	}
+}
+
 func TestNativeCounterConcurrent(t *testing.T) {
 	endpoint, table := ddbEndpoint(t)
 	ddb := newDDB(t, endpoint)
-	client, closer, err := redimos.NewClient(ddb, redimos.Options{Table: table, CounterMode: "native"})
+	client, closer, err := newEmbeddedClient(ddb, redimos.Options{Table: table, CounterMode: "native"})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}

@@ -39,7 +39,7 @@ func Example_inProcessClient() {
 
 	// Build the in-process client. The returned *redis.Client is an ordinary go-redis
 	// client, but it talks to redimos in-process over an in-memory conn.
-	client, closer, err := redimos.NewClient(ddb, redimos.Options{
+	client, closer, err := newEmbeddedClient(ddb, redimos.Options{
 		Table:   "redis-data",
 		MultiDB: true,
 	})
@@ -101,8 +101,8 @@ func Example_inProcessClient_autoCreateTable() {
 
 	// AutoCreate: create the table (with redimo's schema) if it is missing, or
 	// verify an existing one is compatible, before the client is returned.
-	client, closer, err := redimos.NewClient(ddb, redimos.Options{
-		Table:           "redis-data",
+	client, closer, err := newEmbeddedClient(ddb, redimos.Options{
+		Table:      "redis-data",
 		AutoCreate: true,
 	})
 	if err != nil {
